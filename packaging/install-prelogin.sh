@@ -38,7 +38,7 @@ EOF
 trusted_dir() {
     # ls -e prints a separate line for every macOS ACL entry.
     # shellcheck disable=SC2012
-    [[ -d $1 && ! -L $1 && $(stat -f '%u:%Lp' "$1") =~ ^0:7[05][05]$ &&
+    [[ -d $1 && ! -L $1 && $(stat -f '%u:%Lp' "$1") =~ ^0:7[0145][0145]$ &&
        $(ls -lde "$1" | wc -l) -eq 1 ]] || die "unsafe directory: $1"
 }
 ensure_dir() {
