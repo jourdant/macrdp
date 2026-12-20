@@ -283,9 +283,15 @@ mod mac {
             stream
                 .add_output_handler(
                     move |sample: CMSampleBuffer, _| {
+                        // screencapturekit 2.1.0 returns None for frame_status()
+                        // on macOS 26 (the attachment value is NSNumber, not a
+                        // Swift SCFrameStatus); match src/capture.rs's is_none_or
+                        // and require a pixel buffer so idle/blank samples never
+                        // overwrite a pending frame.
                         if sample
                             .frame_status()
-                            .is_some_and(|status| status.has_content())
+                            .is_none_or(|status| status.has_content())
+                            && sample.image_buffer().is_some()
                         {
                             *pending.lock().unwrap() = Some(sample);
                         }
