@@ -48,7 +48,7 @@ ensure_dir() {
 
 # Read only named fields. Neither config is shell code.
 field() { awk -F= -v key="$1" '$1 == key {print substr($0,length(key)+2)}' "$settings"; }
-attribute() { dscl . -read "$1" "$2" | sed -n "s/^$2: //p"; }
+attribute() { dscl . -read "$1" "$2" | sed -nE "s/^(dsAttrTypeNative:)?$2: //p"; }
 valid_name() { [[ $1 =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]]; }
 
 resolve_user() {
@@ -161,7 +161,23 @@ stage_tls() {
         as_user cat "$support/cert.pem" > "$tls/cert.pem"
         as_user cat "$support/key.pem" > "$tls/key.pem"
     else
-        openssl req -x509 -newkey rsa:3072 -nodes -days 365 -subj /CN=macrdp \
+        # macOS ships LibreSSL whose `openssl req -x509` defaults to X.509 v1
+        # without an extensions section, which rustls rejects (UnsupportedCertVersion).
+        cat > "$stage/openssl.cnf" <<'CNF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_ext
+prompt = no
+[dn]
+CN = macrdp
+[v3_ext]
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost, IP:127.0.0.1
+CNF
+        openssl req -x509 -newkey rsa:3072 -nodes -days 365 \
+            -config "$stage/openssl.cnf" \
             -keyout "$tls/key.pem" -out "$tls/cert.pem"
     fi
     openssl x509 -in "$tls/cert.pem" -checkend 0 -noout
@@ -220,7 +236,16 @@ EOF
 # ordinary agent yet, seed one to restore on disable, as the controller would.
 user_agent() {
     as_user /usr/bin/python3 -I -S - "$1" "$plist" "$label" "$home" "$bin" "$socket" <<'PY'
-import os, pathlib, plistlib, sys, tempfile
+import os, pathlib, plistlib, subprocess, sys, tempfile
+
+def load_plist(raw: bytes) -> dict:
+    # Upstream launchagent.plist.template contains `--config` inside an XML comment,
+    # which launchd/plutil accept but strict Expat rejects; normalize via plutil first.
+    normalized = subprocess.run(
+        ["/usr/bin/plutil", "-convert", "xml1", "-o", "-", "--", "-"],
+        input=raw, capture_output=True, check=True,
+    ).stdout
+    return plistlib.loads(normalized)
 action, path, label, home, binary, socket = sys.argv[1:]
 path = pathlib.Path(path)
 backup = path.with_name(path.name + ".pre-prelogin.bak")
@@ -236,7 +261,7 @@ if action == "status":
     if not path.is_file():
         print("User agent missing")
     else:
-        args = plistlib.loads(path.read_bytes()).get("ProgramArguments", [])
+        args = load_plist(path.read_bytes()).get("ProgramArguments", [])
         print("User agent present, broker arguments",
               "configured" if args[:1] == [binary] and args[-2:] == ["--broker-socket", socket]
               else "absent or incorrect")
@@ -248,7 +273,7 @@ if action == "restore" and backup.is_file():
 
 if path.is_file():
     original = path.read_bytes()
-    job = plistlib.loads(original)
+    job = load_plist(original)
     if job["Label"] != label or "Program" in job:
         sys.exit("Expected the packaged macrdp LaunchAgent")
 else:
