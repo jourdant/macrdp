@@ -300,7 +300,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func runHeadless(_ args: [String]) -> Int32 {
         if args.contains("--print-paths") {
             print("label:      \(label)")
-            print("bind:       \(readConfig()["BIND"] ?? "127.0.0.1:3390")")
+            print("bind:       \(PreloginMode.current?.bind ?? readConfig()["BIND"] ?? "127.0.0.1:3390")")
             print("server app: \(locateServerApp()?.path ?? "NOT FOUND")")
             print("plist:      \(plistURL.path)")
             print("config:     \(configURL.path)")
@@ -335,6 +335,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// (the usual case — both dragged into the same folder), then the standard
     /// install locations.
     func locateServerApp() -> URL? {
+        if PreloginMode.current != nil { return PreloginMode.app }
         let candidates = [
             Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("macrdp.app"),
             URL(fileURLWithPath: "/Applications/macrdp.app"),
@@ -357,14 +358,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// so a caller that wants the change now must reload (`reloadAgent`).
     @discardableResult
     func installLaunchAgent(serverApp: URL) -> Bool {
-        let bin = serverApp.appendingPathComponent("Contents/MacOS/macrdp").path
+        let arguments = PreloginMode.arguments(serverApp: serverApp, config: configURL,
+                                               mode: PreloginMode.current)
         let old = NSDictionary(contentsOf: plistURL)
         // Keep the environment of an installed plist (a debug RUST_LOG, a
         // MACRDP_* tunable): rewriting an older plist must not reset it.
         let env = old?["EnvironmentVariables"] as? [String: String] ?? ["RUST_LOG": "info"]
         let dict: [String: Any] = [
             "Label": label,
-            "ProgramArguments": [bin, "--config", configURL.path],
+            "ProgramArguments": arguments,
             "RunAtLoad": true,
             "KeepAlive": true,
             // Without a ProcessType, launchd starts the agent as a background

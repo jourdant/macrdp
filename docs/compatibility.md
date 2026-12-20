@@ -77,6 +77,12 @@ the login lockout and the local channels).
 These may change in any release. The release notes mention changes that users would
 notice.
 
+- **[Pre-login mode](prelogin.md)** is experimental and requires an explicit
+  admin install. Its role flags (`--prelogin-broker`, `--prelogin-helper`,
+  `--prelogin-worker`), `--prelogin-config`, the desktop agent's `--broker-socket`
+  and the system layout under `/Library/Application Support/macrdp/` (including
+  `prelogin.conf` and `run/broker.sock`) may change together. Ordinary per-user
+  defaults, paths and launch arguments are unchanged.
 - **Experimental features**, marked EXPERIMENTAL in [cli.md](cli.md): `--multi-monitor`,
   `--lock-on-disconnect`, `--auto-unlock`, `--capture-nv12`, `--enable-usb-redirection`,
   `--enable-microphone-redirection` and `--udp-migrate-egfx` (and their `config.env`

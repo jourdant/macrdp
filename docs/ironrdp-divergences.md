@@ -17,6 +17,14 @@ To change a divergence: make the commit on the branch, then bump the rev in `Car
 goes in `vendor/macrdp-rdpeudp/Cargo.toml` and `vendor/macrdp-rdpeudp/fuzz/Cargo.toml`, which pull
 `ironrdp-core` when built on their own.
 
+## Future upstream seam
+
+At pinned revision `1977020`, `on_authenticated_from` doesn't receive the
+rejected username. Exposing it would let [pre-login mode](prelogin.md)
+recognize a client retrying the other phase's saved username after handover.
+That retry could return `Neutral` (rate-limited, no strike or strike reset)
+instead of `Refused`. Until then, a failed retry can count towards lockout.
+
 ## Keeping the fork safe
 
 macrdp builds whatever the pinned rev contains, so the fork is part of the supply chain:

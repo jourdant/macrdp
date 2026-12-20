@@ -68,6 +68,32 @@ Known limits, documented and outside the threat model:
   `--capture-primary` is engaged (use `--shield-primary`), and protected content (DRM video,
   password-manager windows) is excluded from screen capture by design.
 
+## Pre-login mode
+
+[Experimental pre-login access](docs/prelogin.md) splits four roles across the
+same signed executable in a root-owned system bundle.
+
+- The root broker owns TCP, checks console UID and directory UUID, tracks login
+  failures and revokes connections on console changes. It parses no TLS or RDP.
+- A dedicated unprivileged `_macrdp` worker handles TLS, NLA and RDP before
+  login. Its random credential opens only the login window. The installer never
+  stores a macOS password in system storage.
+- The root LoginWindow helper handles capture and input without networking or
+  credentials. Its capture allowlist is limited to the SecurityAgent login UI
+  and loginwindow. Missing windows or a completed login fail closed. There is
+  no full-display fallback.
+- The authorized user's Aqua agent handles the desktop with ordinary desktop
+  authentication. Both local agents and the broker authenticate one another
+  with `LOCAL_PEERTOKEN`, the expected effective UID and an exact code directory
+  hash (`cdhash`) match. The worker uses an inherited socket pair.
+
+**Shared key risk.** The broker passes read-only file descriptors for the same
+TLS key and certificate to the worker and desktop agent. This preserves the
+client's certificate pin across reconnects. Either recipient can copy the key
+material. Compromise of either role or a retained original key can expose the
+identity of both phases. Replace the pair and reverify client pins after a
+suspected compromise. Rotating the login credential alone leaves TLS unchanged.
+
 ## Hardening already in place
 
 The login path is rate-limited with a lockout, authentication events can go to a JSON audit log

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.clintcan.macrdp.prelogin-helper</string>
+
+    <key>LimitLoadToSessionType</key>
+    <string>LoginWindow</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/Application Support/macrdp/macrdp.app/Contents/MacOS/macrdp</string>
+        <string>--prelogin-helper</string>
+        <string>--prelogin-config</string>
+        <string>/Library/Application Support/macrdp/prelogin.conf</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/macrdp/prelogin-helper.err.log</string>
+</dict>
+</plist>
