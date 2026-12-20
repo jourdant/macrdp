@@ -70,29 +70,45 @@ Known limits, documented and outside the threat model:
 
 ## Pre-login mode
 
-[Experimental pre-login access](docs/prelogin.md) splits four roles across the
-same signed executable in a root-owned system bundle.
+[Experimental pre-login access](docs/prelogin.md) requires an administrator to
+install a system copy of macrdp. Four roles share that signed executable.
 
 - The root broker owns TCP, checks console UID and directory UUID, tracks login
-  failures and revokes connections on console changes. It parses no TLS or RDP.
-- A dedicated unprivileged `_macrdp` worker handles TLS, NLA and RDP before
-  login. Its random credential opens only the login window. The installer never
-  stores a macOS password in system storage.
+  failures, emits `macrdp::audit` events and revokes connections on console
+  changes. It passes accepted sockets to the protocol handlers without parsing
+  TLS or RDP.
+- An unprivileged `_macrdp` worker handles unauthenticated traffic, TLS, NLA and
+  RDP before login. It enters a deny-by-default Seatbelt sandbox before serving
+  clients. The random pre-login password grants access to the login window.
+  The installer never stores a macOS password in system storage.
 - The root LoginWindow helper handles capture and input without networking or
   credentials. Its capture allowlist is limited to the SecurityAgent login UI
   and loginwindow. Missing windows or a completed login fail closed. There is
   no full-display fallback.
-- The authorized user's Aqua agent handles the desktop with ordinary desktop
-  authentication. Both local agents and the broker authenticate one another
-  with `LOCAL_PEERTOKEN`, the expected effective UID and an exact code directory
-  hash (`cdhash`) match. The worker uses an inherited socket pair.
+- The authorized user's Aqua agent handles ordinary desktop authentication.
+  Local agents and the broker check peer audit tokens (`LOCAL_PEERTOKEN`),
+  effective UID and the exact code directory hash (`cdhash`). The broker binds
+  agent identity to the expected audit session ID (`asid`). The worker uses an
+  inherited socket pair.
 
-**Shared key risk.** The broker passes read-only file descriptors for the same
-TLS key and certificate to the worker and desktop agent. This preserves the
-client's certificate pin across reconnects. Either recipient can copy the key
-material. Compromise of either role or a retained original key can expose the
-identity of both phases. Replace the pair and reverify client pins after a
-suspected compromise. Rotating the login credential alone leaves TLS unchanged.
+The broker fixes the TLS pair (`tls/cert.pem`, `tls/key.pem`) and secret
+(`cred/prelogin.cred`) under `/Library/Application Support/macrdp/`. Logs go
+to `/Library/Logs/macrdp/`. The root-owned `prelogin.conf` cannot redirect
+these paths or select another worker account.
+
+**Shared TLS key risk.** The broker passes read-only descriptors for the same
+certificate and key to the worker and desktop agent so the client can keep its
+pin across reconnects. Both can copy the key material. Even inside Seatbelt,
+a compromised worker could leak the key over a client connection. An attacker
+who can intercept LAN traffic could then impersonate the pinned desktop server
+in a man-in-the-middle attack, collect NTLMv2 challenge responses and try
+password guesses offline. After suspected compromise, isolate the host, replace
+the TLS pair, verify the new pins out of band and rotate exposed credentials.
+Rotating the pre-login password alone leaves the shared key unchanged.
+
+**Same-user boundary.** Treat code running as the authorized desktop user as
+trusted with that user's session. Peer checks cannot protect against an attacker
+who controls that account's LaunchAgent, configuration or desktop process.
 
 ## Hardening already in place
 

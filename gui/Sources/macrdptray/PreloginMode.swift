@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// The installer moves prelogin.conf aside on disable. The app and TLS
@@ -9,15 +10,30 @@ struct PreloginMode {
     let bind: String
 
     static var current: PreloginMode? {
-        guard let text = try? String(contentsOf: root.appendingPathComponent("prelogin.conf"),
-                                     encoding: .utf8) else { return nil }
-        return PreloginMode(text: text, uid: getuid())
+        load(root.appendingPathComponent("prelogin.conf"), uid: getuid())
+    }
+
+    static func load(_ url: URL, uid: uid_t) -> PreloginMode? {
+        // Check and read the same inode, even if disable runs concurrently.
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, trusted(info),
+              let data = try? FileHandle(fileDescriptor: fd, closeOnDealloc: false).readToEnd(),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return PreloginMode(text: text, uid: uid)
+    }
+
+    static func trusted(_ info: stat) -> Bool {
+        info.st_uid == 0 && info.st_mode & S_IFMT == S_IFREG && info.st_mode & 0o022 == 0
     }
 
     init?(text: String, uid: uid_t) {
         let config = parseConfigText(text)
-        guard uid != 0, config["AUTHORIZED_UID"] == String(uid) else { return nil }
-        bind = config["BIND"] ?? "0.0.0.0:3390"
+        guard uid != 0, config["AUTHORIZED_UID"] == String(uid),
+              let address = config["BIND"], !address.isEmpty else { return nil }
+        bind = address
     }
 
     // The daemon owns the listener. lsof exits 1 when the agent has no TCP FDs.

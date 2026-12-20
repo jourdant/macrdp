@@ -2,6 +2,8 @@
 
 ```
 src/main.rs       CLI, TCC preflight, TLS cert mgmt, RdpServer assembly
+src/prelogin/     Experimental login-window access, root broker and helper,
+                  sandboxed RDP worker, peer checks and desktop handover
 src/auth.rs       Startup PAM auth against the macOS account (libpam FFI)
 src/auth_guard.rs Connection-level auth hardening (Tier 1.2): per-source-IP
                   rate-limiting + escalating auto-expiring lockout + a greppable

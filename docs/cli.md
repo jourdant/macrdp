@@ -846,3 +846,14 @@ settles it, which is faster than reading logs. `EXTRA_FLAGS` is appended after e
 dedicated key: an on/off flag there silently overrides its key, a duplicated valued flag
 takes the `EXTRA_FLAGS` value (before 0.19.3 it stopped startup), and `BITRATE` and
 `CURSOR_SCALE` always win (see packaging/README.md).
+
+## Experimental pre-login roles
+
+These internal flags support the [admin-installed pre-login mode](prelogin.md)
+on macOS 26+. The installer supplies them through launchd.
+
+- `--prelogin-broker` starts the system broker. `--prelogin-config PATH` names its root-owned configuration.
+- `--prelogin-helper` runs the capture and input helper in LoginWindow.
+- `--broker-socket PATH` connects the desktop agent to the broker for accepted connections.
+
+Use `packaging/install-prelogin.sh` for status and credential management.

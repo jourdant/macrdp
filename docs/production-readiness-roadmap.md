@@ -22,6 +22,11 @@ It is:
 That is reachable. Everything below moves toward it; the [NO-GOs](#the-honest-no-gos)
 are scope limits, not gaps to close.
 
+[Experimental pre-login mode](prelogin.md) lets one operator reach the login
+window on macOS 26+ after an admin install and disk unlock. The client must
+reconnect when the desktop takes over. The single-session limit still applies,
+and concurrent users remain out of scope.
+
 ## Tier 1 — Security (lifts the "trusted-LAN only" caveat)
 
 1. **Real TLS certificates — DONE (2026-06-30).** The operator can now supply a real

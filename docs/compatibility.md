@@ -78,7 +78,8 @@ These may change in any release. The release notes mention changes that users wo
 notice.
 
 - **[Pre-login mode](prelogin.md)** is experimental and requires an explicit
-  admin install. Its role flags (`--prelogin-broker`, `--prelogin-helper`,
+  admin install on macOS 26+. The broker emits `macrdp::audit` events.
+  Its role flags (`--prelogin-broker`, `--prelogin-helper`,
   `--prelogin-worker`), `--prelogin-config`, the desktop agent's `--broker-socket`
   and the system layout under `/Library/Application Support/macrdp/` (including
   `prelogin.conf` and `run/broker.sock`) may change together. Ordinary per-user

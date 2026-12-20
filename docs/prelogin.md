@@ -1,4 +1,4 @@
-# Pre-login access on macOS 26
+# Pre-login access on macOS 26+
 
 This experimental, admin-installed mode lets one operator reach the macOS login
 window after the disk is unlocked. Ordinary per-user installations are unchanged.
@@ -16,10 +16,15 @@ Keep local access available while testing, including for the first logout.
   Keychain password. Keep the ordinary app for rollback. Stop any separate
   bare-binary server. Don't run `install-launchagent.sh` while the broker is active.
 - Use a trusted LAN or VPN. Restrict inbound TCP to trusted peers. Never
-  port-forward RDP from the public internet. The broker defaults to **all IPv4
-  interfaces** on TCP 3390, independent of the desktop's `config.env`. Specify
-  `--bind` to narrow it. A VPN running only in a user's session may be unavailable
+  port-forward RDP from the public internet. A per-user VPN may be unavailable
   before login.
+- Choose the listener for **both** login and desktop access. On first install,
+  omitting `--bind` inherits the account's valid `BIND` from
+  `~/Library/Application Support/macrdp/config.env`. If missing or invalid,
+  the installer uses **`127.0.0.1:3390`** (loopback only). Check the printed
+  address. An inherited wildcard exposes all interfaces. Use `--bind IP:PORT`
+  or `--bind '[IPv6]:PORT'` to override it. Later desktop settings changes
+  leave the broker's address unchanged.
 
 ## Install and test
 
@@ -35,14 +40,23 @@ The default source is `/Applications/macrdp.app`. Use `--app PATH` to select a
 different build and `--prelogin-user NAME` to change the default
 `macrdp-prelogin` name. Save the random pre-login password in a password manager.
 It's displayed once. Avoid terminal recording and output redirection.
-The installer rejects ad-hoc signatures by default. For a trusted development
-build only, pass `--allow-adhoc` on install or upgrade.
 
-Both phases present the same certificate. Supply `--cert PATH --key PATH` together
-for a PEM certificate and matching unencrypted private key. Otherwise the installer
-keeps the system pair, imports the account's existing `cert.pem` and `key.pem`
-from `~/Library/Application Support/macrdp`, or generates a self-signed pair.
-Verify the fingerprint out of band before accepting a new identity.
+On install and upgrade, check the staged app's printed signing authorities,
+TeamIdentifier and CDHash against a trusted source. Pass `--team-id ID` on
+each command to require a specific Apple signing team. By default the installer
+requires a non-ad-hoc signature and hardened runtime. It rejects entitlements
+that allow debugging, disable library validation or enable DYLD environment
+variables. **Only for a trusted test build**, `--allow-adhoc` relaxes those
+checks. Signature integrity and any requested team pin still apply.
+
+Both phases present the same certificate. The installer keeps the existing
+system pair or generates a new self-signed X.509 v3 certificate and private key
+in a root-only directory. It never automatically imports the desktop user's
+key. To import a PEM certificate and matching unencrypted key explicitly, pass
+`--cert PATH --key PATH` together. Each must be a regular file of at most
+1 MiB. Symlinks are rejected. Verify the fingerprint out of band before
+accepting a new identity. Read about the [shared TLS key risk](../SECURITY.md#pre-login-mode)
+before using a key shared with any other service.
 
 1. In System Settings → Privacy & Security → Screen & System Audio Recording,
    click **+**, press Command-Shift-G and select
@@ -82,11 +96,12 @@ Managing the alert doesn't grant capture access.
 
 ## What runs
 
-The root broker owns TCP and tracks console identity and authentication failures.
-It hands accepted sockets to an unprivileged `_macrdp` protocol worker before
-login or to the authorized user's Aqua agent after login. A separate root
-LoginWindow agent captures only login UI and posts input. The worker receives
-its connection to that agent only after authentication. See the
+The installer adds **two root jobs**. One persistent LaunchDaemon runs the
+broker, which owns TCP, tracks the console and emits `macrdp::audit` events.
+One LoginWindow LaunchAgent runs the helper, which captures only login UI and
+posts input. The broker hands accepted sockets to a sandboxed `_macrdp` worker
+before login or to the authorized user's Aqua agent after login. Only after
+authentication does the worker receive a connection to the helper. See the
 [security model](../SECURITY.md#pre-login-mode).
 
 There is one authorized account and one active desktop. Switching to another
@@ -96,14 +111,24 @@ synchronize Caps Lock with the client. Use Shift for uppercase letters.
 
 The desktop agent uses the broker socket exclusively. The controller preserves
 this when rewriting its plist.
-Privileged jobs use `/Library/Application Support/macrdp/prelogin.conf`.
-The broker reads the pre-login secret from
-`/Library/Application Support/macrdp/cred/prelogin.cred` (root-owned mode 0600
-inside a root-only 0700 directory). A new authenticated connection replaces
-the previous session. Failed authentication leaves that session running.
-Check `/Library/Logs/macrdp/{broker,prelogin-helper}.err.log` for startup failures.
+
+The broker reads `/Library/Application Support/macrdp/prelogin.conf`. It accepts
+`AUTHORIZED_USER`, `AUTHORIZED_UID`, `AUTHORIZED_UUID`, the required `BIND`,
+`PRELOGIN_USER`, `WORKER_UID`, `WORKER_GID` and supported optional `GUARD_*`
+settings. The worker account and paths are hard-coded. The broker rejects
+`TLS_CERT`, `TLS_KEY`, `PRELOGIN_CRED_FILE`, `WORKER_USER` and `LOG_DIR` here.
+
+- The system directory contains `tls/cert.pem`, `tls/key.pem` and
+  `cred/prelogin.cred`. The root-owned secret has mode 0600 in a 0700 directory.
+- Check `/Library/Logs/macrdp/{broker,prelogin-helper}.err.log` for failures.
+
+A new authenticated connection replaces the previous session. Failed
+authentication leaves that session running.
 
 ## Maintenance and rollback
+
+Use only `packaging/install-prelogin.sh` for status, rotation and revocation.
+The server's former credential-management flag has been removed.
 
 ```sh
 sudo packaging/install-prelogin.sh rotate-credential
@@ -124,7 +149,9 @@ cannot guarantee erasure from APFS snapshots or backups.
 v3 pair, restarts the jobs and prints the SHA-256 fingerprint. It disconnects
 active clients. Verify the new fingerprint before reconnecting.
 
-Upgrade migrates the legacy credential into the private directory. It checks
+Upgrade migrates the legacy credential into the private directory, removes
+obsolete path and worker settings, and updates the helper job. A legacy config
+without `BIND` gets `127.0.0.1:3390` on upgrade. The installer checks
 the new signature against the installed app's designated requirement. Use
 `--force-identity` only after independently verifying a change of signer.
 The installer swaps the system bundle, restarts the jobs and rolls back
@@ -138,7 +165,7 @@ own bind settings. If no agent existed before installation, disable removes
 the broker agent instead. A failed restoration stops uninstall so you can
 resolve the issue and retry before removing the system copy.
 
-Run `install --user alice` again to reuse the saved settings and TLS identity
+Run `install --user alice` again to reuse the saved bind address and TLS identity
 with a fresh password. Uninstall also removes the system app,
 configuration, credentials, TLS pair and system logs. Include `--purge-user` to
 delete the worker account and group. The ordinary user's files and Keychain stay.

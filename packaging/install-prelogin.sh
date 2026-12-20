@@ -25,9 +25,10 @@ agent="/Library/LaunchAgents/$helper.plist"
 die() { echo "install-prelogin: $*" >&2; exit 1; }
 usage() {
     cat >&2 <<EOF
-Usage: sudo $0 install --user NAME [--bind IP:PORT] [--app PATH] [--cert PATH --key PATH] [--prelogin-user NAME] [--allow-adhoc]
+Usage: sudo $0 install --user NAME [--bind IP:PORT] [--app PATH] [--cert PATH --key PATH] [--prelogin-user NAME] [--team-id ID] [--allow-adhoc]
+       --bind defaults to the desktop config.env BIND or 127.0.0.1:3390 (reinstall keeps saved BIND).
        sudo $0 status | rotate-credential | revoke-credential | renew-cert | disable
-       sudo $0 upgrade [--app PATH] [--allow-adhoc] [--force-identity]
+       sudo $0 upgrade [--app PATH] [--team-id ID] [--allow-adhoc] [--force-identity]
        sudo $0 uninstall [--purge-user]
 EOF
     exit 2
@@ -115,11 +116,39 @@ create_role() {
 }
 
 verify_app() {
-    local executable="$1/Contents/MacOS/macrdp" details
-    details=$(codesign -dv "$1" 2>&1) || return 1
-    if [[ $details == *Signature=adhoc* && $allow_adhoc != yes ]]; then
-        echo "Ad-hoc signature rejected. Use --allow-adhoc only for a trusted test build." >&2
-        return 1
+    local executable="$1/Contents/MacOS/macrdp" details runtime=no
+    details=$(codesign -dvvv "$1" 2>&1) || return 1
+    if grep -Eq '^CodeDirectory .*flags=0x[[:xdigit:]]+\(([^,]+,)*runtime(,|\))' <<<"$details"; then
+        runtime=yes
+    fi
+    echo "App: $1 (hardened runtime: $runtime)"
+    grep -E '^(Authority|TeamIdentifier|CDHash|Signature)=' <<<"$details" || return 1
+    if ! grep -q '^Authority=' <<<"$details"; then echo "Authority=(none)"; fi
+    if [[ -n $team_id ]]; then
+        # A self-signed certificate can claim another team's OU.
+        if ! grep -Fxq "TeamIdentifier=$team_id" <<<"$details" ||
+           ! codesign --verify --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$team_id\"" "$1"; then
+            echo "Expected Apple team $team_id" >&2
+            return 1
+        fi
+    fi
+    # Status reports the installed signature independently of install policy.
+    if [[ $command != status && $allow_adhoc != yes ]]; then
+        if grep -Fxq 'Signature=adhoc' <<<"$details" || [[ $runtime != yes ]]; then
+            echo "Require a non-ad-hoc signature and hardened runtime. Use --allow-adhoc only for a trusted test build." >&2
+            return 1
+        fi
+        # An empty stream means no entitlements. Fail closed on display or parse errors.
+        codesign -d --entitlements :- "$1" 2>/dev/null | /usr/bin/python3 -I -S -c '
+import plistlib, sys
+raw = sys.stdin.buffer.read()
+entitlements = plistlib.loads(raw) if raw else {}
+for key in ("com.apple.security.get-task-allow",
+            "com.apple.security.cs.disable-library-validation",
+            "com.apple.security.cs.allow-dyld-environment-variables"):
+    if entitlements.get(key):
+        sys.exit("Rejected development entitlement: " + key)
+' || return 1
     fi
     [[ -x $executable && $(plutil -extract CFBundleExecutable raw "$1/Contents/Info.plist") == macrdp ]] &&
         codesign --verify --strict "$1" &&
@@ -161,18 +190,33 @@ if ctypes.CDLL(None, use_errno=True).renamex_np(os.fsencode(sys.argv[1]), os.fse
 PY
 }
 
+# Open once and bound the read even if the file changes during import.
+copy_pem() {
+    /usr/bin/python3 -I -S - "$1" "$2" <<'PY'
+import os, stat, sys
+limit = 1024 * 1024
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+with os.fdopen(fd, "rb") as source:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        sys.exit("Expected a regular PEM file of at most 1 MiB")
+    data = source.read(limit + 1)
+    if len(data) > limit:
+        sys.exit("PEM file exceeds 1 MiB")
+with open(sys.argv[2], "xb") as dest:
+    dest.write(data)
+PY
+}
+
 stage_tls() {
     local tls="$stage/tls"
     mkdir "$tls"
     if [[ -n $cert ]]; then
-        cat < "$cert" > "$tls/cert.pem"
-        cat < "$key" > "$tls/key.pem"
-    elif [[ $command != renew-cert && ( -f $base/tls/cert.pem || -f $base/tls/key.pem ) ]]; then
-        cat "$base/tls/cert.pem" > "$tls/cert.pem"
-        cat "$base/tls/key.pem" > "$tls/key.pem"
-    elif [[ $command != renew-cert ]] && as_user test -f "$support/cert.pem" && as_user test -f "$support/key.pem"; then
-        as_user cat "$support/cert.pem" > "$tls/cert.pem"
-        as_user cat "$support/key.pem" > "$tls/key.pem"
+        copy_pem "$cert" "$tls/cert.pem"
+        copy_pem "$key" "$tls/key.pem"
+    elif [[ $command != renew-cert && ( -e $base/tls/cert.pem || -e $base/tls/key.pem ) ]]; then
+        copy_pem "$base/tls/cert.pem" "$tls/cert.pem"
+        copy_pem "$base/tls/key.pem" "$tls/key.pem"
     else
         # macOS ships LibreSSL whose `openssl req -x509` defaults to X.509 v1
         # without an extensions section, which rustls rejects (UnsupportedCertVersion).
@@ -209,7 +253,7 @@ migrate_credential() {
     ensure_dir "$base/cred" 700
     local configured
     configured=$(field PRELOGIN_CRED_FILE)
-    if [[ $configured == "$legacy" || -z $configured ]]; then
+    if [[ $configured == "$legacy" || ( -z $configured && -e $legacy && ! -e $cred ) ]]; then
         if [[ -e $legacy ]]; then
             [[ -f $legacy && ! -L $legacy && $(stat -f '%u:%Lp:%z' "$legacy") == 0:600:48 ]] ||
                 die "unsafe legacy credential, revoke it first"
@@ -219,15 +263,19 @@ migrate_credential() {
             # A revoked legacy credential must stay revoked across an upgrade.
             rm -f "$cred"
         fi
-        sed '/^PRELOGIN_CRED_FILE=/d' "$settings" > "$stage/config"
-        printf 'PRELOGIN_CRED_FILE=%s\n' "$cred" >> "$stage/config"
-        chown root:wheel "$stage/config"
-        chmod 644 "$stage/config"
-        mv "$stage/config" "$settings"
-    elif [[ $configured != "$cred" ]]; then
+    elif [[ -n $configured && $configured != "$cred" ]]; then
         die "unexpected PRELOGIN_CRED_FILE in $settings"
     fi
-    rm -f "$legacy"
+    # Keep the legacy secret for rollback until the new broker starts.
+    sed -E '/^[[:space:]]*(TLS_CERT|TLS_KEY|PRELOGIN_CRED_FILE|WORKER_USER|LOG_DIR)[[:space:]]*=/d' "$settings" > "$stage/config"
+    if ! grep -Eq '^[[:space:]]*BIND[[:space:]]*=' "$stage/config"; then
+        # Older brokers accepted a missing BIND and listened on every interface.
+        printf '\nBIND=127.0.0.1:3390\n' >> "$stage/config"
+        echo "Legacy config has no BIND. Limiting the listener to 127.0.0.1:3390." >&2
+    fi
+    chown root:wheel "$stage/config"
+    chmod 644 "$stage/config"
+    mv "$stage/config" "$settings"
 }
 
 # Match prelogin::cred (24 random bytes as 48 hex digits, no trailing LF).
@@ -260,13 +308,9 @@ AUTHORIZED_USER=$account
 AUTHORIZED_UID=$user_id
 AUTHORIZED_UUID=$uuid
 BIND=$bind
-TLS_CERT=$base/tls/cert.pem
-TLS_KEY=$base/tls/key.pem
 PRELOGIN_USER=$login
-PRELOGIN_CRED_FILE=$cred
 WORKER_UID=$worker_uid
 WORKER_GID=$worker_gid
-LOG_DIR=$logs
 EOF
     chown root:wheel "$stage/config"
     chmod 644 "$stage/config"
@@ -459,7 +503,7 @@ status() {
     fi
     [[ -f $daemon ]] && echo "Daemon plist installed" || echo "Daemon plist absent"
     [[ -f $agent ]] && echo "LoginWindow plist installed" || echo "LoginWindow plist absent"
-    if ! pgrep -u 0 -f "^$bin --prelogin-helper " | sed 's/^/LoginWindow helper pid /'; then
+    if ! pgrep -u 0 -f "^$bin --prelogin-helper( |$)" | sed 's/^/LoginWindow helper pid /'; then
         echo "No LoginWindow helper process"
     fi
     id _macrdp 2>/dev/null || echo "_macrdp missing"
@@ -490,6 +534,8 @@ cleanup() {
         echo "Upgrade failed, restoring previous build" >&2
         (stop_jobs)
         if [[ $swapped == yes ]]; then swap_dirs "$stage/macrdp.app" "$app"; fi
+        mv -f "$stage/previous.conf" "$conf"
+        mv -f "$stage/previous-helper.plist" "$agent"
         (start_jobs)
     elif [[ $rollback == renew ]]; then
         echo "Certificate renewal failed, restoring previous identity" >&2
@@ -498,6 +544,10 @@ cleanup() {
         (start_jobs)
     elif [[ $rollback == install ]]; then
         echo "Install failed, disabling pre-login" >&2
+        if [[ $agent_stopped == yes && ! -f $conf ]]; then
+            # Before publication disable has no config to resolve this user from.
+            (user_agent restore && start_user)
+        fi
         (disable)
         if (( CREATED_ROLE )); then
             dscl . -delete /Users/_macrdp
@@ -506,6 +556,45 @@ cleanup() {
     fi
     if [[ -n $stage ]]; then rm -rf "$stage"; fi
     exit "$rc"
+}
+
+# Parse the desktop setting as data, including quoted values and comments.
+desktop_bind() {
+    as_user /usr/bin/python3 -I -S - "$support/config.env" <<'PY'
+import os, re, stat, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+except OSError:
+    sys.exit()
+if not stat.S_ISREG(os.fstat(fd).st_mode):
+    sys.exit()
+value = ""
+with os.fdopen(fd, encoding="utf-8-sig") as config:
+    for line in config:
+        match = re.fullmatch(r"(?:export )?\s*BIND\s*=\s*(.*)", line.strip())
+        if match:
+            raw = match[1]
+            quoted = re.fullmatch(r"""(["'])(.*?)\1\s*(?:#.*)?""", raw)
+            value = quoted[2] if quoted else re.split(r"\s+#", raw, 1)[0]
+if len(value) <= 64 and "\x00" not in value:
+    print(value)
+PY
+}
+
+valid_bind() {
+    /usr/bin/python3 -I -S - "$1" <<'PY'
+import ipaddress, sys
+host, _, port = sys.argv[1].rpartition(":")
+if not port.isascii() or not port.isdigit() or not 0 < int(port) <= 65535 or "%" in host:
+    sys.exit(1)
+try:
+    if host.startswith("[") and host.endswith("]"):
+        ipaddress.IPv6Address(host[1:-1])
+    else:
+        ipaddress.IPv4Address(host)
+except ValueError:
+    sys.exit(1)
+PY
 }
 
 install_mode() {
@@ -522,7 +611,14 @@ install_mode() {
         login=${login:-$(field PRELOGIN_USER)}
         source_app=${source_app:-$app}
     fi
-    bind=${bind:-0.0.0.0:3390}
+    if [[ -z $bind ]]; then
+        if ! bind=$(desktop_bind) || ! valid_bind "$bind"; then
+            bind=127.0.0.1:3390
+        fi
+    else
+        valid_bind "$bind" || die "Expected --bind IP:PORT or [IPv6]:PORT"
+    fi
+    echo "Pre-login and desktop listener: $bind"
     login=${login:-macrdp-prelogin}
     source_app=${source_app:-/Applications/macrdp.app}
     shopt -s nocasematch
@@ -530,16 +626,6 @@ install_mode() {
         die "choose a separate pre-login username"
     fi
     shopt -u nocasematch
-    /usr/bin/python3 -I -S - "$bind" <<'PY'
-import ipaddress, sys
-host, _, port = sys.argv[1].rpartition(":")
-if not port.isascii() or not port.isdigit() or not 0 < int(port) <= 65535 or "%" in host:
-    sys.exit("Expected IP:PORT or [IPv6]:PORT")
-if host.startswith("[") and host.endswith("]"):
-    ipaddress.IPv6Address(host[1:-1])
-else:
-    ipaddress.IPv4Address(host)
-PY
     stage_app
     stage_tls
     plutil -lint "$pkg/prelogin-broker.plist.template" "$pkg/prelogin-helper.plist.template"
@@ -550,6 +636,9 @@ PY
     ensure_dir "$logs" 750
     as_user mkdir -p "$support"
     if ! as_user test -f "$support/config.env"; then
+        if as_user test -e "$support/config.env" || as_user test -L "$support/config.env"; then
+            die "expected a regular desktop config.env"
+        fi
         as_user tee "$support/config.env" < "$pkg/config.env.example" >/dev/null
     fi
     if [[ -d $app ]]; then swap_dirs "$stage/macrdp.app" "$app"
@@ -557,9 +646,11 @@ PY
     if [[ -d $base/tls ]]; then swap_dirs "$stage/tls" "$base/tls"
     else mv "$stage/tls" "$base/tls"; fi
 
-    write_settings
+    # Publishing prelogin.conf tells the tray to rewrite the agent. Back up first.
     bootout "$gui/$label"
+    agent_stopped=yes
     user_agent install
+    write_settings
     rotate
     install -o root -g wheel -m 644 "$pkg/prelogin-broker.plist.template" "$daemon"
     install -o root -g wheel -m 644 "$pkg/prelogin-helper.plist.template" "$agent"
@@ -579,7 +670,7 @@ EOF
 command=${1:-}
 [[ $# -gt 0 ]] || usage
 shift
-account='' bind='' login='' source_app='' cert='' key='' purge=no allow_adhoc=no force_identity=no CREATED_ROLE=0
+agent_stopped=no team_id='' account='' bind='' login='' source_app='' cert='' key='' purge=no allow_adhoc=no force_identity=no CREATED_ROLE=0
 while (($#)); do
     if [[ $command == uninstall && $1 == --purge-user ]]; then purge=yes; shift; continue; fi
     case "$command/$1" in
@@ -592,6 +683,9 @@ while (($#)); do
         install/--bind) bind=$2 ;;
         install/--prelogin-user) login=$2 ;;
         install/--app|upgrade/--app) source_app=$2 ;;
+        install/--team-id|upgrade/--team-id)
+            [[ $2 =~ ^[A-Z0-9]{10}$ ]] || die "expected a 10-character Apple Team ID"
+            team_id=$2 ;;
         install/--cert) cert=$2 ;;
         install/--key) key=$2 ;;
         *) usage ;;
@@ -608,7 +702,10 @@ esac
 for tool in /usr/bin/{python3,plutil,otool,openssl,codesign}; do
     [[ -x $tool ]] || die "missing $tool. Install Command Line Tools with xcode-select --install"
 done
-xcode-select -p >/dev/null 2>&1 || die "Command Line Tools required. Run xcode-select --install"
+developer_dir=$(xcode-select -p 2>/dev/null) || die "Command Line Tools required. Run xcode-select --install"
+
+trusted_dir "$developer_dir"
+export DEVELOPER_DIR="$developer_dir"
 
 for dir in /Library "/Library/Application Support" /Library/Logs /Library/LaunchDaemons /Library/LaunchAgents; do
     trusted_dir "$dir"
@@ -649,13 +746,18 @@ case $command in
         source_app=${source_app:-/Applications/macrdp.app}
         stage=$(mktemp -d "$base/.upgrade.XXXXXXXX")
         stage_app
+        plutil -lint "$pkg/prelogin-helper.plist.template"
+        cp -p "$conf" "$stage/previous.conf"
+        cp -p "$agent" "$stage/previous-helper.plist"
         rollback=upgrade
         stop_jobs
         migrate_credential
+        install -o root -g wheel -m 644 "$pkg/prelogin-helper.plist.template" "$agent"
         swap_dirs "$stage/macrdp.app" "$app"
         swapped=yes
         start_jobs
         rollback=
+        rm -f "$legacy"
         ;;
     renew-cert)
         [[ -f $conf ]] || die "no active installation"
@@ -674,7 +776,8 @@ case $command in
         [[ -f $settings ]] || die "no installed configuration"
         stage=$(mktemp -d "$base/.credential.XXXXXXXX")
         if [[ $command == rotate-credential ]]; then
-            [[ $(field PRELOGIN_CRED_FILE) == "$cred" ]] || die "upgrade before rotating a legacy credential"
+            configured=$(field PRELOGIN_CRED_FILE)
+            [[ $configured == "$cred" || ( -z $configured && ! -e $legacy ) ]] || die "upgrade before rotating a legacy credential"
             ensure_dir "$base/cred" 700
             rotate
         else
