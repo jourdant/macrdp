@@ -338,7 +338,14 @@ pub fn read_console_snapshot() -> Result<ConsoleSnapshot> {
     mac::read_console_snapshot()
 }
 
-/// Per-frame helper check. Never launch a directory lookup from the helper.
+/// Helper only. Check the calling WindowServer session independently
+/// of the system console. Missing or malformed data always closes the gate.
+#[cfg(target_os = "macos")]
+pub fn is_login_window_active() -> bool {
+    mac::login_incomplete() && login_window_active()
+}
+
+/// System console check. Never launch a directory lookup from the helper.
 pub fn login_window_active() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -414,6 +421,35 @@ mod mac {
         // value before returning it independently of its container.
         dict.find(key.cast())
             .map(|v| unsafe { CFType::wrap_under_get_rule(*v) })
+    }
+
+    pub(super) fn login_incomplete() -> bool {
+        // SAFETY: optional CoreGraphics Copy function, as in
+        // virtual_display/private_api.rs. Type-check the returned CF objects.
+        unsafe {
+            let symbol = libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"CGSessionCopyCurrentDictionary".as_ptr(),
+            );
+            if symbol.is_null() {
+                return false;
+            }
+            let copy: unsafe extern "C" fn() -> CFTypeRef = std::mem::transmute(symbol);
+            let session = copy();
+            if session.is_null() {
+                return false;
+            }
+            CFType::wrap_under_create_rule(session)
+                .downcast::<CFDictionary>()
+                .and_then(|d| {
+                    field(
+                        &d,
+                        CFString::new("kCGSessionLoginDoneKey").as_concrete_TypeRef(),
+                    )
+                })
+                .and_then(|v| v.downcast::<CFBoolean>())
+                .is_some_and(|done| !bool::from(done))
+        }
     }
 
     fn signing_hash(code: CFType) -> Result<Vec<u8>> {
@@ -509,21 +545,8 @@ mod mac {
             !user.is_empty() && user != "." && user != ".." && !user.contains(['/', '\n', '\r']),
             "invalid console short name"
         );
-        let output = std::process::Command::new("/usr/bin/dscl")
-            .env_clear()
-            .args([
-                ".",
-                "-read",
-                &format!("/Users/{user}"),
-                "UniqueID",
-                "GeneratedUID",
-            ])
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "local OpenDirectory user lookup failed"
-        );
-        let attrs = std::str::from_utf8(&output.stdout)?;
+        let record = super::super::broker::directory_record(user)?;
+        let attrs = std::str::from_utf8(&record)?;
         let get = |key: &str| {
             attrs
                 .lines()

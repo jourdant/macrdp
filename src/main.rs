@@ -204,6 +204,22 @@ fn primary_screen_geometry() -> ((f64, f64), (f64, f64)) {
     args_override_self = true
 )]
 struct Args {
+    /// Own the pre-login TCP listener as a system daemon.
+    #[arg(long, group = "prelogin_role")]
+    prelogin_broker: bool,
+    /// Run the LoginWindow capture and input agent.
+    #[arg(long, group = "prelogin_role")]
+    prelogin_helper: bool,
+    #[arg(long, group = "prelogin_role", hide = true)]
+    prelogin_worker: bool,
+    #[arg(long, default_value = prelogin::PRELOGIN_CONF)]
+    prelogin_config: PathBuf,
+    /// Use only connections passed by the system broker.
+    #[arg(long, group = "prelogin_role")]
+    broker_socket: Option<PathBuf>,
+    #[arg(long, group = "prelogin_role", value_enum)]
+    prelogin_credential: Option<prelogin::CredentialCommand>,
+
     /// Address to bind. Defaults to loopback only — pass `0.0.0.0:3390`
     /// explicitly to accept LAN connections. Port 3389 (the standard RDP
     /// port) is privileged; 3390 is the unprivileged dev default.
@@ -970,8 +986,8 @@ struct Args {
 
     /// Read all settings from a `key=value` config file (the same `config.env`
     /// the menu-bar controller writes) instead of from individual flags. When
-    /// present, every other flag is ignored and the effective settings come
-    /// entirely from the file — this is what the LaunchAgent passes so launchd
+    /// present, only broker mode accepts additional CLI overrides. The
+    /// LaunchAgent passes the config file so launchd
     /// runs THIS signed binary directly (stable Background-Task-Management
     /// identity, no unsigned wrapper script). See packaging/config.env.example
     /// for the recognized keys; unknown keys are ignored.
@@ -1569,7 +1585,7 @@ fn generate_and_persist(
 
 /// The TLS material derived from the persisted cert/key, shared across the TCP
 /// connection and the UDP multitransport flows.
-struct TlsMaterial {
+pub(crate) struct TlsMaterial {
     /// rustls acceptor for the main TCP RDP connection.
     acceptor: TlsAcceptor,
     /// Raw `subjectPublicKey` BIT STRING for CredSSP channel binding.
@@ -1579,7 +1595,7 @@ struct TlsMaterial {
     /// Cert DER, for building the lossy (`UdpFecL`) flow's DTLS context (Phase 2).
     cert_der: Vec<u8>,
     /// Private-key DER, same purpose as `cert_der`.
-    key_der: Vec<u8>,
+    key_der: Zeroizing<Vec<u8>>,
 }
 
 /// `--virtual-display-hidpi` values (the bare flag means `on`).
@@ -1678,6 +1694,22 @@ fn make_tls_acceptor(
         _ => anyhow::bail!("--cert and --key must be supplied together (or neither)"),
     };
 
+    tls_from_der(certs, key)
+}
+
+pub(crate) fn make_tls_acceptor_from_pem_bytes(
+    mut cert_pem: &[u8],
+    mut key_pem: &[u8],
+) -> Result<TlsMaterial> {
+    let certs = rustls_pemfile::certs(&mut cert_pem).collect::<std::io::Result<_>>()?;
+    let key = rustls_pemfile::private_key(&mut key_pem)?.context("missing TLS key")?;
+    tls_from_der(certs, key)
+}
+
+fn tls_from_der(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<TlsMaterial> {
     // CredSSP's public-key channel-binding hashes the raw `subjectPublicKey`
     // BIT STRING contents from the X.509 cert — i.e. the DER-encoded
     // RSAPublicKey itself, NOT the full SubjectPublicKeyInfo wrapper. See
@@ -1699,7 +1731,7 @@ fn make_tls_acceptor(
     // Capture the cert + key DER before they're moved into the rustls config —
     // the lossy UDP flow's DTLS server (Phase 2) is built from the same bytes.
     let cert_der = cert_der_bytes.to_vec();
-    let key_der = key.secret_der().to_vec();
+    let key_der = Zeroizing::new(key.secret_der().to_vec());
 
     let mut config = ServerConfig::builder()
         .with_no_client_auth()
@@ -2784,6 +2816,23 @@ fn main() -> Result<()> {
             _ => {}
         }
     }
+    let args = Args::parse();
+    if args.prelogin_worker {
+        return prelogin::worker::run(
+            &args.prelogin_config,
+            args.width.context("missing worker width")?,
+            args.height.context("missing worker height")?,
+        );
+    }
+    if args.prelogin_helper {
+        return prelogin::helper::run(&args.prelogin_config);
+    }
+    if args.prelogin_broker {
+        return prelogin::broker::run(&args.prelogin_config);
+    }
+    if let Some(command) = args.prelogin_credential {
+        return command.run(&args.prelogin_config);
+    }
     // Build the tokio runtime explicitly so every worker thread starts
     // at boosted QoS (see `boost_thread_qos`). `#[tokio::main]`'s
     // generated runtime gives us no hook for this. Crucially: the main
@@ -2796,7 +2845,7 @@ fn main() -> Result<()> {
             boost_thread_qos();
         })
         .build()?;
-    let result = rt.block_on(async_main());
+    let result = rt.block_on(async_main(args));
     if let Err(e) = &result {
         // In macrdp.log too, not only on stderr (under launchd a separate
         // file). Before the log is set up, this does nothing.
@@ -2850,7 +2899,7 @@ fn parse_max_client_size(spec: &str) -> Result<(u16, u16), String> {
 /// `packaging/macrdp-launch` translation exactly (same keys, same defaults).
 #[cfg(test)]
 fn args_from_config(path: &Path) -> Result<Args> {
-    args_from_config_with_notes(path).map(|(args, _)| args)
+    config_with_notes(path).map(|(args, _)| args)
 }
 
 /// [`args_from_config`], plus what's worth warning about in the file: keys
@@ -2858,7 +2907,14 @@ fn args_from_config(path: &Path) -> Result<Args> {
 /// that this binary would otherwise drop silently) and deprecated keys and
 /// flags. Logging isn't set up yet when the config is read, so the caller logs
 /// these afterwards.
-fn args_from_config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
+fn config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
+    args_from_config_with_notes(path, std::iter::empty())
+}
+
+fn args_from_config_with_notes(
+    path: &Path,
+    overrides: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(Args, Vec<String>)> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("reading config file {}", path.display()))?;
 
@@ -3296,8 +3352,12 @@ fn args_from_config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
 
     // Re-parse through clap so every value is validated exactly as a CLI arg
     // would be (SocketAddr, numeric ranges, mutually-exclusive checks).
-    let args = Args::try_parse_from(&argv)
-        .with_context(|| format!("config file {} produced invalid settings", path.display()))?;
+    let args = Args::try_parse_from(
+        argv.into_iter()
+            .map(std::ffi::OsString::from)
+            .chain(overrides),
+    )
+    .with_context(|| format!("config file {} produced invalid settings", path.display()))?;
     Ok((args, notes))
 }
 
@@ -3587,8 +3647,23 @@ fn spawn_autodetect_ticker(
     })
 }
 
-async fn async_main() -> Result<()> {
-    let mut args = Args::parse();
+fn configured_args(
+    args: Args,
+    argv: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<(Args, Vec<String>)> {
+    let Some(path) = args.config.as_deref() else {
+        return Ok((args, vec![]));
+    };
+    // Preserve the direct launcher's file-only behavior. In broker mode
+    // append explicit CLI flags last, before clap supplies any defaults.
+    if args.broker_socket.is_some() {
+        args_from_config_with_notes(path, argv.into_iter().skip(1))
+    } else {
+        config_with_notes(path)
+    }
+}
+
+async fn async_main(args: Args) -> Result<()> {
     // Where the auth-status file goes for the controller (#266): beside the
     // config file when there is one, else the default config directory.
     let status_dir: Option<PathBuf> = args
@@ -3596,11 +3671,11 @@ async fn async_main() -> Result<()> {
         .as_deref()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .or_else(|| default_cert_dir().ok());
-    // If launched with `--config <file>` (the LaunchAgent path), the file is the
-    // sole source of truth — rebuild Args from it.
-    let mut config_notes = Vec::new();
-    if let Some(cfg_path) = args.config.clone() {
-        (args, config_notes) = args_from_config_with_notes(&cfg_path)?;
+    let (mut args, mut config_notes) = configured_args(args, std::env::args_os())?;
+    if args.broker_socket.is_some() {
+        args.enable_udp_multitransport = false;
+        args.enable_lossy_audio = false;
+        args.relay_socket = false;
     }
     // Deprecated flags given directly on the command line.
     config_notes.extend(deprecated_flag_notes(
@@ -4304,13 +4379,26 @@ async fn async_main() -> Result<()> {
             "--cert and --key must be supplied together (or neither, for the self-signed default)"
         ));
     }
+    let (mut broker_source, material) = if let Some(path) = &args.broker_socket {
+        let (source, tls, reserved) = prelogin::broker_source::BrokerSource::connect_aqua(path)?;
+        anyhow::ensure!(
+            !username.eq_ignore_ascii_case(&reserved),
+            "desktop username is reserved for pre-login"
+        );
+        (Some(source), tls)
+    } else {
+        (
+            None,
+            make_tls_acceptor(&cert_dir, args.cert.as_deref(), args.key.as_deref())?,
+        )
+    };
     let TlsMaterial {
         acceptor: tls,
         spki_der,
         config: udp_tls_config,
         cert_der: udp_cert_der,
         key_der: udp_key_der,
-    } = make_tls_acceptor(&cert_dir, args.cert.as_deref(), args.key.as_deref())?;
+    } = material;
 
     // Resolve desktop dimensions + geometry. Three paths:
     //   - virtual display: width/height are already enforced as required
@@ -4777,9 +4865,13 @@ async fn async_main() -> Result<()> {
     // can reach the server. A relay can name 127.0.0.1 as the client (HAProxy
     // does for a local tunnel's connections), so with --relay-socket a
     // loopback address may be anyone and counts like any other.
-    hooks.extend(auth_guard::AuthGuardHandler::from_env(
-        args.bind.ip().is_loopback() && !args.relay_socket,
-    ));
+    if let Some(source) = &broker_source {
+        hooks.push(Box::new(source.hook()));
+    } else {
+        hooks.extend(auth_guard::AuthGuardHandler::from_env(
+            args.bind.ip().is_loopback() && !args.relay_socket,
+        ));
+    }
     #[cfg(target_os = "macos")]
     hooks.push(Box::new(permission_activity));
     hooks.push(Box::new(conn_hooks::FingerprintLogHook));
@@ -4889,7 +4981,13 @@ async fn async_main() -> Result<()> {
         // macrdp is a single console session: a new authenticated client takes it
         // over. Without this the default (Queue) leaves the second client hanging
         // in the listen backlog until the first disconnects.
-        .with_connection_policy(ironrdp_server::ConnectionPolicy::Preempt)
+        .with_connection_policy(if broker_source.is_some() {
+            // The broker enforces exclusivity. Queue keeps callbacks tied to
+            // the single serving ticket, including failed handshakes.
+            ironrdp_server::ConnectionPolicy::Queue
+        } else {
+            ironrdp_server::ConnectionPolicy::Preempt
+        })
         .with_max_static_channel_message_size(MAX_STATIC_CHANNEL_MESSAGE)
         .with_max_dynamic_channel_message_size(MAX_DYNAMIC_CHANNEL_MESSAGE)
         .build();
@@ -5064,13 +5162,17 @@ async fn async_main() -> Result<()> {
         domain: None,
     }));
 
-    info!(
-        addr = %args.bind,
-        user = %username,
-        "macrdp listening — connect with: mstsc / xfreerdp at port {} as {}",
-        args.bind.port(),
-        username,
-    );
+    if broker_source.is_some() {
+        info!(user = %username, "macrdp accepting connections from the system broker");
+    } else {
+        info!(
+            addr = %args.bind,
+            user = %username,
+            "macrdp listening — connect with: mstsc / xfreerdp at port {} as {}",
+            args.bind.port(),
+            username,
+        );
+    }
     let mut relay_source = if args.relay_socket {
         let path = local_socket::app_support_path(relay_socket::SOCKET_NAME)
             .context("--relay-socket: no home directory for the socket")?;
@@ -5083,6 +5185,9 @@ async fn async_main() -> Result<()> {
         None
     };
     let serve = async {
+        if let Some(source) = broker_source.as_mut() {
+            return source.serve(&mut server).await;
+        }
         match relay_source.as_mut() {
             Some(source) => server.serve(source).await,
             None => server.run().await,
@@ -5315,6 +5420,33 @@ mod config_tests {
     }
 
     #[test]
+    fn config_preserves_broker_socket_and_cli_overrides() {
+        let path = write_temp(
+            "broker",
+            "BIND=0.0.0.0:3390\nHIDPI=1\nEXTRA_FLAGS=--fps 20\n",
+        );
+        let argv = [
+            "macrdp",
+            "--config",
+            path.to_str().unwrap(),
+            "--broker-socket",
+            "/path/to/broker.sock",
+            "--fps",
+            "30",
+        ]
+        .map(std::ffi::OsString::from);
+        let (args, _) = configured_args(Args::try_parse_from(&argv).unwrap(), argv).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(
+            args.broker_socket.as_deref(),
+            Some(Path::new("/path/to/broker.sock"))
+        );
+        assert_eq!(args.fps, Some(30));
+        assert!(args.hidpi);
+        assert_eq!(args.bind.to_string(), "0.0.0.0:3390");
+    }
+
+    #[test]
     fn parses_full_config_into_flags() {
         let path = write_temp(
             "full",
@@ -5391,7 +5523,7 @@ mod config_tests {
             "inline_comment",
             "ALT_BACKTICK_SWITCH=1  # TEMP #405 trial (was 0)\nALT_SPACE_SPOTLIGHT=1 # note\n",
         );
-        let (a, notes) = args_from_config_with_notes(&p).unwrap();
+        let (a, notes) = config_with_notes(&p).unwrap();
         assert!(a.alt_backtick_switch);
         assert!(a.alt_space_spotlight);
         assert!(notes.is_empty(), "{notes:?}");
@@ -5436,7 +5568,7 @@ mod config_tests {
             "VIRTUAL_DISPLAY=0\nVD_WIDTH=1920\nVD_HEIGHT=1080\nVD_HIDPI=1\n\
              PRIMARY_MODE=shield\nCAPTURE_PRIMARY=1\nFORK_WORKERS=1\n",
         );
-        let (_, notes) = args_from_config_with_notes(&p).unwrap();
+        let (_, notes) = config_with_notes(&p).unwrap();
         fs::remove_file(&p).ok();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("FORK_WORKERS"));
@@ -5843,7 +5975,7 @@ mod config_tests {
             "bom",
             "\u{feff}BIND=0.0.0.0:3390\rENABLE_AAC=1\r\nHIDPI=1\n",
         );
-        let (args, notes) = args_from_config_with_notes(&path).unwrap();
+        let (args, notes) = config_with_notes(&path).unwrap();
         fs::remove_file(&path).ok();
         assert_eq!(args.bind.to_string(), "0.0.0.0:3390");
         assert!(args.enable_aac);
@@ -5858,7 +5990,7 @@ mod config_tests {
             "ENABLE_H264=true\nENABLE_AAC=Yes\nHIDPI=on\nRICH_CLIPBOARD=off\n\
              NETWORK_AUTODETECT=\nLOSSLESS_TEXT=2\n",
         );
-        let (args, notes) = args_from_config_with_notes(&path).unwrap();
+        let (args, notes) = config_with_notes(&path).unwrap();
         fs::remove_file(&path).ok();
         assert!(args.enable_h264, "true is on (it used to turn H.264 off)");
         assert!(args.enable_aac);
@@ -5874,7 +6006,7 @@ mod config_tests {
     fn primary_mode_is_read_the_same_whatever_its_case() {
         let mode = |body: &str| {
             let path = write_temp("pmode", &format!("VIRTUAL_DISPLAY=1\n{body}"));
-            let (args, notes) = args_from_config_with_notes(&path).unwrap();
+            let (args, notes) = config_with_notes(&path).unwrap();
             fs::remove_file(&path).ok();
             let m = if args.capture_primary {
                 "capture"
@@ -5909,7 +6041,7 @@ mod config_tests {
         const VAR: &str = "MACRDP_DETACH_RESTART_ON_STUCK";
         std::env::remove_var(VAR);
         let path = write_temp("bridge1", "DETACH_RESTART_ON_STUCK=maybe\n");
-        let (_, notes) = args_from_config_with_notes(&path).unwrap();
+        let (_, notes) = config_with_notes(&path).unwrap();
         fs::remove_file(&path).ok();
         assert!(
             std::env::var(VAR).is_err(),
@@ -5920,7 +6052,7 @@ mod config_tests {
             .any(|n| n.contains("DETACH_RESTART_ON_STUCK=maybe")));
 
         let path = write_temp("bridge2", "DETACH_RESTART_ON_STUCK=Off\n");
-        args_from_config_with_notes(&path).unwrap();
+        config_with_notes(&path).unwrap();
         fs::remove_file(&path).ok();
         assert_eq!(std::env::var(VAR).as_deref(), Ok("0"));
         std::env::remove_var(VAR);

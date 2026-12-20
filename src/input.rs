@@ -1116,8 +1116,7 @@ pub fn bound_ax_calls() {
 #[cfg(not(target_os = "macos"))]
 pub fn bound_ax_calls() {}
 
-#[cfg(target_os = "macos")]
-mod scancodes;
+pub(crate) mod scancodes;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod unicode_keys;
 

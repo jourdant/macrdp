@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 
-use super::{DEFAULT_PRELOGIN_USER, PRELOGIN_CONF, PRELOGIN_DIR};
+use super::{DEFAULT_PRELOGIN_USER, PRELOGIN_DIR};
 
 #[derive(Debug, Clone)]
 pub struct PreloginConfig {
@@ -141,16 +141,16 @@ impl PreloginConfig {
         Ok(cfg)
     }
 
-    pub fn load() -> Result<Self> {
-        verify_root_owned_dir(Path::new(PRELOGIN_DIR))?;
+    pub fn load_checked(path: &Path) -> Result<Self> {
+        verify_root_owned_file(path)?;
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(PRELOGIN_CONF)?;
+            .open(path)?;
         let meta = file.metadata()?;
         ensure!(
             meta.is_file() && trusted(meta.uid(), meta.mode()) && meta.mode() & 0o7777 == 0o644,
-            "expected root-owned 0644 {PRELOGIN_CONF}"
+            "expected root-owned 0644 pre-login config"
         );
         let mut s = String::new();
         file.read_to_string(&mut s)?;

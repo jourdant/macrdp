@@ -131,7 +131,7 @@ impl ironrdp_server::SoundServerFactory for KeepAliveSound {
 struct NoNetwork;
 impl ironrdp_tokio::NetworkClient for NoNetwork {
     async fn send(&mut self, _req: &NetworkRequest) -> ConnectorResult<Vec<u8>> {
-        unreachable!("CredSSP disabled — NetworkClient must not be called")
+        unreachable!("in-process tests must never require external authentication")
     }
 }
 
@@ -205,7 +205,7 @@ fn server_tls_acceptor() -> tokio_rustls::TlsAcceptor {
 /// A minimal client `Config` requesting a `width`×`height` desktop, TLS-only
 /// (no CredSSP). Field set mirrors IronRDP's own `examples/screenshot.rs` for
 /// this pinned rev.
-fn client_config(width: u16, height: u16) -> Config {
+pub(crate) fn client_config(width: u16, height: u16) -> Config {
     use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
     use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
     use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
@@ -422,7 +422,7 @@ where
 
 /// The handshake behind [`connect_client_with_cookie`], with the caller's
 /// client `config`, returning the client's whole `ConnectionResult`.
-async fn connect_client_with_config<S>(
+pub(crate) async fn connect_client_with_config<S>(
     client_io: S,
     config: Config,
     cookie: Option<ServerAutoReconnect>,
@@ -453,6 +453,7 @@ async fn connect_client_with_setup<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
 {
+    let nla = config.enable_credssp;
     // pre-TLS negotiation
     let mut connector = setup(ClientConnector::new(
         config,
@@ -473,6 +474,19 @@ where
     let server_name = rustls::pki_types::ServerName::try_from("localhost")?.to_owned();
     let tls_stream = tls_connector.connect(server_name, initial).await?;
 
+    let server_public_key = if nla {
+        use der::Decode;
+        let cert = &tls_stream.get_ref().1.peer_certificates().unwrap()[0];
+        x509_cert::Certificate::from_der(cert.as_ref())?
+            .tbs_certificate
+            .subject_public_key_info
+            .subject_public_key
+            .raw_bytes()
+            .to_vec()
+    } else {
+        Vec::new()
+    };
+
     // finalize over TLS
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
     let mut tls_framed = TokioFramed::new(tls_stream);
@@ -483,8 +497,7 @@ where
         &mut tls_framed,
         &mut net,
         "localhost".into(),
-        // server_public_key: only used for CredSSP channel binding (off).
-        Vec::new(),
+        server_public_key,
         None,
     )
     .await?
@@ -2829,7 +2842,7 @@ async fn audio_waves_reach_the_client_over_the_static_channel() -> anyhow::Resul
             let feeder_sender = Arc::clone(&sender);
             let feeder = tokio::task::spawn_local(async move {
                 let wave = vec![7u8; 3528]; // 20 ms of 44.1 kHz 16-bit stereo
-                for ts in 0u32.. {
+                for ts in 0u32..=u32::MAX / 20 {
                     let tx = feeder_sender.lock().unwrap().clone();
                     if let Some(tx) = tx {
                         let _ = tx.try_send((wave.clone(), ts * 20, None));
