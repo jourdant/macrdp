@@ -101,7 +101,7 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
 /// can pick any address in it, so counting per address would let it rotate
 /// past the rate limit and the lockout. Loopback is never folded (`::1` masked
 /// to /64 would stop being loopback).
-fn guard_key(ip: IpAddr) -> IpAddr {
+pub(crate) fn guard_key(ip: IpAddr) -> IpAddr {
     match canonical_ip(ip) {
         IpAddr::V6(v6) if !v6.is_loopback() => {
             let bits = u128::from(v6) & !((1u128 << 64) - 1);

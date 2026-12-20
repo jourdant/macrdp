@@ -7,7 +7,6 @@ use anyhow::{bail, ensure, Result};
 use super::PROTOCOL_VERSION;
 
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
-const MAX_ERROR: usize = 1024;
 const HEADER: usize = 10;
 const MAX_INPUT: usize = 64;
 // CGEventFlags: alphaShift, shift, control, alternate, command.
@@ -20,13 +19,6 @@ pub enum HelperToWorker {
         height: u16,
         seq: u64,
         bgra: Vec<u8>,
-    },
-    HelperStatus {
-        screen_granted: bool,
-        ax_granted: bool,
-        width: u16,
-        height: u16,
-        error: Option<String>,
     },
 }
 
@@ -118,28 +110,6 @@ impl HelperToWorker {
                 w.write_all(&seq.to_be_bytes())?;
                 w.write_all(bgra)?;
             }
-            Self::HelperStatus {
-                screen_granted,
-                ax_granted,
-                width,
-                height,
-                error,
-            } => {
-                let msg = error.as_deref().unwrap_or_default();
-                ensure!(
-                    msg.len() <= MAX_ERROR && *width <= 4096 && *height <= 2160,
-                    "invalid helper status"
-                );
-                header(w, 2, 7 + msg.len())?;
-                w.write_all(&[
-                    *screen_granted as u8,
-                    *ax_granted as u8,
-                    error.is_some() as u8,
-                ])?;
-                w.write_all(&width.to_be_bytes())?;
-                w.write_all(&height.to_be_bytes())?;
-                w.write_all(msg.as_bytes())?;
-            }
         }
         Ok(())
     }
@@ -158,27 +128,6 @@ impl HelperToWorker {
                     height,
                     seq,
                     bgra,
-                })
-            }
-            (2, n) if (7..=7 + MAX_ERROR).contains(&n) => {
-                let [screen, ax, present] = take(r)?;
-                let width = u16::from_be_bytes(take(r)?);
-                let height = u16::from_be_bytes(take(r)?);
-                ensure!(width <= 4096 && height <= 2160, "invalid status dimensions");
-                let error = if boolean(present)? {
-                    let mut msg = vec![0; n - 7];
-                    r.read_exact(&mut msg)?;
-                    Some(String::from_utf8(msg)?)
-                } else {
-                    ensure!(n == 7, "unexpected status bytes");
-                    None
-                };
-                Ok(Self::HelperStatus {
-                    screen_granted: boolean(screen)?,
-                    ax_granted: boolean(ax)?,
-                    width,
-                    height,
-                    error,
                 })
             }
             _ => bail!("invalid helper opcode or length"),
@@ -265,35 +214,18 @@ mod tests {
 
     #[test]
     fn helper_round_trip() {
-        for msg in [
-            HelperToWorker::Frame {
-                width: 2,
-                height: 1,
-                seq: u64::MAX,
-                bgra: vec![3; 8],
-            },
-            HelperToWorker::HelperStatus {
-                screen_granted: false,
-                ax_granted: true,
-                width: 0,
-                height: 0,
-                error: Some("denied".into()),
-            },
-            HelperToWorker::HelperStatus {
-                screen_granted: true,
-                ax_granted: true,
-                width: 1680,
-                height: 900,
-                error: None,
-            },
-        ] {
-            let mut bytes = vec![];
-            msg.write_to(&mut bytes).unwrap();
-            assert_eq!(
-                HelperToWorker::read_from(&mut bytes.as_slice()).unwrap(),
-                msg
-            );
-        }
+        let msg = HelperToWorker::Frame {
+            width: 2,
+            height: 1,
+            seq: u64::MAX,
+            bgra: vec![3; 8],
+        };
+        let mut bytes = vec![];
+        msg.write_to(&mut bytes).unwrap();
+        assert_eq!(
+            HelperToWorker::read_from(&mut bytes.as_slice()).unwrap(),
+            msg
+        );
     }
 
     #[test]
@@ -365,7 +297,7 @@ mod tests {
         for msg in [
             wire(1, MAX_FRAME_BYTES + 13, &[]),
             wire(1, 13, &[0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-            wire(2, MAX_ERROR + 8, &[]),
+            wire(2, 7, &[0; 7]),
             wire(3, 4, &[0; 4]),
         ] {
             assert!(HelperToWorker::read_from(&mut msg.as_slice()).is_err());

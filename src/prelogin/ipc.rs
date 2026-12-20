@@ -43,12 +43,10 @@ pub enum PeerToBroker {
     Hello {
         role: PeerRole,
         version: u32,
-        manager_name: Option<String>,
     },
     AuthVerdict {
         conn_id: u64,
         outcome: VerdictOutcome,
-        reason: Option<String>,
     },
     SessionClosed {
         conn_id: u64,
@@ -690,12 +688,10 @@ mod tests {
             Hello {
                 role: PeerRole::AquaAgent,
                 version: 1,
-                manager_name: Some("Aqua".into()),
             },
             AuthVerdict {
                 conn_id: u64::MAX,
                 outcome: VerdictOutcome::Neutral,
-                reason: None,
             },
             SessionClosed {
                 conn_id: 3,

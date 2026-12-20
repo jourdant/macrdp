@@ -56,39 +56,5 @@ pub mod broker_source;
 pub mod helper;
 pub mod worker;
 
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
-pub enum CredentialCommand {
-    Provision,
-    Rotate,
-    Revoke,
-    Status,
-}
-
-impl CredentialCommand {
-    pub fn run(self, path: &std::path::Path) -> anyhow::Result<()> {
-        let cfg = config::PreloginConfig::load_checked(path)?;
-        let file = &cfg.prelogin_cred_file;
-        match self {
-            Self::Provision | Self::Rotate => {
-                if matches!(self, Self::Provision) {
-                    anyhow::ensure!(
-                        cred::status(file)? == cred::Status::Missing,
-                        "already provisioned"
-                    );
-                }
-                let password = cred::rotate(file)?;
-                println!(
-                    "Pre-login user: {}\nPassword (shown once): {}",
-                    cfg.prelogin_user,
-                    password.as_str()
-                );
-            }
-            Self::Revoke => cred::revoke(file)?,
-            Self::Status => println!("{:?}", cred::status(file)?),
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests;

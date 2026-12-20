@@ -1,6 +1,6 @@
 //! The system daemon serializes policy decisions and owns all revocation
 //! handles. No connection is ever parsed as TLS or RDP in this process.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, Notify, Semaphore};
 use super::config::{self, PreloginConfig};
 use super::cred;
 use super::ipc::{self, BrokerToPeer, PeerToBroker};
-use super::state::{Assignment, BrokerAction, BrokerCore, PeerRole, State};
+use super::state::{Assignment, BrokerAction, BrokerCore, PeerRole, Reject, State, VerdictOutcome};
 use super::{BROKER_SOCKET, BROKER_SOCKET_DIR, PROTOCOL_VERSION};
 
 /// Own the unreaped PID exclusively. No other thread calls waitpid.
@@ -59,7 +59,12 @@ impl Drop for Child {
 
 /// All broker children, including caffeinate, go
 /// through the same closed-by-default descriptor and environment policy.
-fn spawn(argv: &[&OsStr], stdout: Option<RawFd>, extra: &[RawFd]) -> Result<Child> {
+fn spawn(
+    argv: &[&OsStr],
+    stdout: Option<RawFd>,
+    stderr: Option<RawFd>,
+    extra: &[RawFd],
+) -> Result<Child> {
     fn check(code: i32) -> io::Result<()> {
         if code != 0 {
             Err(io::Error::from_raw_os_error(code))
@@ -89,7 +94,7 @@ fn spawn(argv: &[&OsStr], stdout: Option<RawFd>, extra: &[RawFd]) -> Result<Chil
     let dev = null.as_raw_fd();
     // Duplicate above all destination slots first: an early dup2(…,3)
     // must never overwrite a later action's source (including the key).
-    let files = [dev, stdout.unwrap_or(dev), 2]
+    let files = [dev, stdout.unwrap_or(dev), stderr.unwrap_or(dev)]
         .into_iter()
         .chain(extra.iter().copied())
         .map(|fd| {
@@ -151,12 +156,14 @@ fn tls_files(cfg: &PreloginConfig) -> Result<[File; 2]> {
         ensure!(
             m.is_file()
                 && m.uid() == 0
+                && !crate::has_extended_acl(&file)?
                 && m.mode() & 0o022 == 0
                 && (!key || (m.mode() & 0o7777 == 0o600 && m.nlink() == 1)),
             "untrusted TLS material"
         );
         Ok(file)
     }
+    config::verify_private_parent(&cfg.tls_key)?;
     Ok([open(&cfg.tls_cert, false)?, open(&cfg.tls_key, true)?])
 }
 
@@ -191,31 +198,36 @@ fn listen(uid: u32) -> Result<(UnixListener, SocketGuard)> {
 }
 
 enum Event {
-    Hello(UnixStream, PeerRole, u32),
+    Hello(UnixStream, PeerRole, u32, u32),
     Message(u64, PeerToBroker),
     Closed(u64),
 }
 
-fn authenticate(socket: UnixStream, uid: u32, tx: mpsc::Sender<Event>) -> Result<()> {
-    let fd = socket.as_raw_fd();
+fn peer_uid(fd: RawFd) -> Result<u32> {
     let (mut euid, mut gid) = (0, 0);
     ensure!(
         unsafe { libc::getpeereid(fd, &mut euid, &mut gid) } == 0,
         "getpeereid"
     );
-    let role = if euid == 0 {
+    Ok(euid)
+}
+
+fn authenticate(socket: UnixStream, uid: u32, tx: mpsc::Sender<Event>) -> Result<()> {
+    let fd = socket.as_raw_fd();
+    let role = if uid == 0 {
         PeerRole::LoginWindowHelper
     } else {
         PeerRole::AquaAgent
     };
-    let peer = ipc::verify_peer_matches_self(fd, if euid == 0 { 0 } else { uid })?;
-    receive_hello(socket, role, peer.pid, tx)
+    let peer = ipc::verify_peer_matches_self(fd, uid)?;
+    receive_hello(socket, role, peer.pid, peer.asid, tx)
 }
 
 fn receive_hello(
     socket: UnixStream,
     role: PeerRole,
     pid: libc::pid_t,
+    asid: u32,
     tx: mpsc::Sender<Event>,
 ) -> Result<()> {
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -223,7 +235,6 @@ fn receive_hello(
         PeerToBroker::Hello {
             role: claimed,
             version,
-            ..
         },
         _,
     ) = ipc::recv_msg_with_fds(&socket)?
@@ -235,7 +246,7 @@ fn receive_hello(
         "invalid peer registration"
     );
     socket.set_read_timeout(None)?;
-    let _ = tx.blocking_send(Event::Hello(socket, role, pid as u32));
+    let _ = tx.blocking_send(Event::Hello(socket, role, pid as u32, asid));
     Ok(())
 }
 
@@ -276,6 +287,10 @@ impl Control {
 struct Peer {
     channel: Control,
     pid: u32,
+    asid: u32,
+    // Aqua can still report a final verdict/close after broker shutdown
+    // of a pending probe. Bound this allowance and consume each reply once.
+    retired: VecDeque<(u64, bool)>,
     role: PeerRole,
     generation: u64,
     size: Option<(u16, u16)>,
@@ -288,6 +303,8 @@ struct Worker {
 }
 struct Connection {
     ticket: Assignment,
+    peer: std::net::SocketAddr,
+    verdict_received: bool,
     token: u64,
     tcp: TcpStream,
     worker: Option<Worker>,
@@ -312,6 +329,8 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.shutdown();
+        tracing::info!(target: "macrdp::audit", event = "disconnect", conn_id = self.ticket.conn_id,
+            src_ip = %self.peer.ip(), src_port = self.peer.port(), role = ?self.ticket.role);
         if let Some(worker) = &self.worker {
             // Advisory only. Never block the kill/reap path on a peer that
             // stopped draining its control socket.
@@ -370,7 +389,16 @@ impl Broker<'_> {
                     self.revoke(generation, format!("{reason:?}"))
                 }
                 BrokerAction::ShutdownConn { conn_id } | BrokerAction::KillWorker { conn_id } => {
-                    self.connections.remove(&conn_id);
+                    if let Some(c) = self.connections.remove(&conn_id) {
+                        if let Some(peer) =
+                            self.peer.as_mut().filter(|p| p.channel.token == c.token)
+                        {
+                            if peer.retired.len() == 32 {
+                                peer.retired.pop_front();
+                            }
+                            peer.retired.push_back((conn_id, !c.verdict_received));
+                        }
+                    }
                 }
                 BrokerAction::GrantBridge { conn_id } => {
                     if let Err(e) = self.grant(conn_id) {
@@ -389,6 +417,7 @@ impl Broker<'_> {
                                 "-w".as_ref(),
                                 std::process::id().to_string().as_ref(),
                             ],
+                            None,
                             None,
                             &[],
                         ) {
@@ -430,12 +459,13 @@ impl Broker<'_> {
         Control::new(socket, self.next_token, self.tx.clone())
     }
 
-    fn register(&mut self, socket: UnixStream, role: PeerRole, pid: u32) -> Result<()> {
+    fn register(&mut self, socket: UnixStream, role: PeerRole, pid: u32, asid: u32) -> Result<()> {
         self.refresh();
         ensure!(
             self.read_errors == 0,
             "console unavailable for registration"
         );
+        ensure!(self.core.matches_asid(asid), "peer audit session mismatch");
         ensure!(self.peer.is_none(), "peer already registered");
         let channel = self.channel(socket)?;
         let generation = self.core.generation();
@@ -447,7 +477,7 @@ impl Broker<'_> {
             let [cert, key] = tls_files(&self.cfg)?;
             let actions = self
                 .core
-                .register(generation, role, pid)
+                .register(generation, role, pid, asid)
                 .context("desktop console mismatch")?;
             self.actions(actions);
             if let Err(e) = channel.send(welcome, &[cert.as_raw_fd(), key.as_raw_fd()]) {
@@ -462,6 +492,8 @@ impl Broker<'_> {
         self.peer = Some(Peer {
             channel,
             pid,
+            asid,
+            retired: VecDeque::new(),
             role,
             generation,
             size: None,
@@ -493,6 +525,7 @@ impl Broker<'_> {
                 height.to_string().as_ref(),
             ],
             None,
+            None,
             &[
                 child_socket.as_raw_fd(),
                 cert.as_raw_fd(),
@@ -508,11 +541,18 @@ impl Broker<'_> {
     }
 
     fn accept(&mut self, tcp: TcpStream) -> Result<()> {
+        ensure!(self.read_errors == 0, "console unavailable for admission");
         super::set_keepalive(&tcp)?;
         let peer = tcp.peer_addr()?;
-        let Ok(ticket) = self.core.admit(peer, Instant::now()) else {
-            return Ok(());
+        let (ticket, actions) = match self.core.admit(peer, Instant::now()) {
+            Ok(admission) => admission,
+            Err(Reject::Guard(decision)) => {
+                crate::auth_guard::audit_reject(peer.ip(), decision);
+                return Ok(());
+            }
+            Err(_) => return Ok(()),
         };
+        self.actions(actions);
         let conn_id = ticket.conn_id;
         let result = (|| {
             let worker = if ticket.role == PeerRole::PreloginWorker {
@@ -531,10 +571,14 @@ impl Broker<'_> {
                 BrokerToPeer::AcceptConn { conn_id, peer },
                 &[tcp.as_raw_fd()],
             )?;
+            tracing::info!(target: "macrdp::audit", event = "accept", conn_id, src_ip = %peer.ip(),
+                src_port = peer.port(), role = ?ticket.role);
             self.connections.insert(
                 conn_id,
                 Connection {
                     ticket,
+                    peer,
+                    verdict_received: false,
                     token,
                     tcp,
                     worker,
@@ -553,6 +597,7 @@ impl Broker<'_> {
     }
 
     fn grant(&mut self, conn_id: u64) -> Result<()> {
+        ensure!(self.read_errors == 0, "console unavailable for bridge");
         let c = self
             .connections
             .get_mut(&conn_id)
@@ -579,7 +624,7 @@ impl Broker<'_> {
     fn event(&mut self, event: Event) -> Result<()> {
         let now = Instant::now();
         match event {
-            Event::Hello(socket, role, pid) => self.register(socket, role, pid)?,
+            Event::Hello(socket, role, pid, asid) => self.register(socket, role, pid, asid)?,
             Event::Closed(token) => {
                 if let Some(p) = self.peer.as_ref().filter(|p| p.channel.token == token) {
                     let actions = self.core.peer_exited(p.generation, p.pid, now);
@@ -591,60 +636,110 @@ impl Broker<'_> {
                     }
                 }
             }
-            Event::Message(token, msg) => match msg {
-                PeerToBroker::AuthVerdict {
-                    conn_id, outcome, ..
-                } => {
-                    if let Some(c) = self.connections.get(&conn_id).filter(|c| c.token == token) {
-                        let actions = self.core.verdict(c.ticket, conn_id, outcome, now);
-                        self.actions(actions);
+            Event::Message(token, msg) => {
+                if let Err(e) = self.message(token, msg, now) {
+                    if self.peer.as_ref().is_some_and(|p| p.channel.token == token) {
+                        self.event(Event::Closed(token))?;
+                    } else if let Some(c) = self.connections.values().find(|c| c.token == token) {
+                        self.close(c.ticket.conn_id, true);
+                    } else {
+                        // Queued before this channel was revoked.
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn message(&mut self, token: u64, msg: PeerToBroker, now: Instant) -> Result<()> {
+        if let Some(p) = self.peer.as_mut().filter(|p| p.channel.token == token) {
+            match msg {
+                PeerToBroker::SessionClosed { conn_id, .. } => {
+                    if let Some(i) = p.retired.iter().position(|&(id, _)| id == conn_id) {
+                        p.retired.remove(i);
+                        return Ok(());
                     }
                 }
-                PeerToBroker::SessionClosed { conn_id, errored } => {
-                    if self
-                        .connections
-                        .get(&conn_id)
-                        .is_some_and(|c| c.token == token)
+                PeerToBroker::AuthVerdict { conn_id, .. } => {
+                    if let Some((_, pending)) = p.retired.iter_mut().find(|(id, _)| *id == conn_id)
                     {
-                        self.close(conn_id, errored);
+                        ensure!(std::mem::take(pending), "duplicate late verdict");
+                        return Ok(());
                     }
                 }
-                PeerToBroker::HelperReady { width, height } => {
-                    self.refresh();
-                    ensure!(self.read_errors == 0, "console unavailable for helper");
-                    let Some(p) = self.peer.as_mut().filter(|p| {
+                _ => {}
+            }
+        }
+        match msg {
+            PeerToBroker::AuthVerdict { conn_id, outcome } => {
+                let c = self
+                    .connections
+                    .get_mut(&conn_id)
+                    .filter(|c| c.token == token)
+                    .context("verdict for unknown connection")?;
+                ensure!(!c.verdict_received, "duplicate verdict");
+                c.verdict_received = true;
+                tracing::info!(target: "macrdp::audit", event = "auth", conn_id,
+                    src_ip = %c.peer.ip(), src_port = c.peer.port(), role = ?c.ticket.role, ?outcome);
+                if outcome == VerdictOutcome::Accepted && self.read_errors != 0 {
+                    self.close(conn_id, true);
+                } else {
+                    let actions = self.core.verdict(c.ticket, conn_id, outcome, now);
+                    self.actions(actions);
+                }
+            }
+            PeerToBroker::SessionClosed { conn_id, errored } => {
+                ensure!(
+                    self.connections
+                        .get(&conn_id)
+                        .is_some_and(|c| c.token == token),
+                    "close for unknown connection"
+                );
+                self.close(conn_id, errored);
+                if let Some(p) = &mut self.peer {
+                    p.retired.retain(|&(id, _)| id != conn_id);
+                }
+            }
+            PeerToBroker::HelperReady { width, height } => {
+                ensure!(
+                    self.peer.as_ref().is_some_and(|p| {
                         p.channel.token == token
                             && p.role == PeerRole::LoginWindowHelper
                             && p.size.is_none()
-                    }) else {
-                        return Ok(());
-                    };
-                    ensure!(
-                        (200..=4096).contains(&width)
-                            && (200..=2160).contains(&height)
-                            && usize::from(width) * usize::from(height) * 4
-                                <= super::bridge::MAX_FRAME_BYTES,
-                        "invalid helper dimensions"
-                    );
-                    let actions = self
-                        .core
-                        .register(p.generation, p.role, p.pid)
-                        .context("helper console mismatch")?;
-                    p.size = Some((width, height));
-                    self.actions(actions);
-                }
-                PeerToBroker::HelperError { code, message } => {
-                    if let Some(p) = self.peer.as_ref().filter(|p| {
-                        p.channel.token == token && p.role == PeerRole::LoginWindowHelper
-                    }) {
-                        eprintln!("LoginWindow helper {code:?}: {message:?}");
-                        let actions = self.core.helper_error(p.generation, now);
-                        self.actions(actions);
-                        self.peer = None;
-                    }
-                }
-                PeerToBroker::Hello { .. } => bail!("duplicate Hello"),
-            },
+                    }),
+                    "unexpected helper ready"
+                );
+                self.refresh();
+                ensure!(self.read_errors == 0, "console unavailable for helper");
+                let p = self.peer.as_mut().context("helper revoked")?;
+                ensure!(
+                    (200..=4096).contains(&width)
+                        && (200..=2160).contains(&height)
+                        && usize::from(width) * usize::from(height) * 4
+                            <= super::bridge::MAX_FRAME_BYTES,
+                    "invalid helper dimensions"
+                );
+                let actions = self
+                    .core
+                    .register(p.generation, p.role, p.pid, p.asid)
+                    .context("helper console mismatch")?;
+                p.size = Some((width, height));
+                self.actions(actions);
+            }
+            PeerToBroker::HelperError { .. } => {
+                let p = self
+                    .peer
+                    .as_ref()
+                    .filter(|p| p.channel.token == token && p.role == PeerRole::LoginWindowHelper)
+                    .context("unexpected helper error")?;
+                tracing::warn!("LoginWindow helper failed");
+                let actions = self.core.helper_error(p.generation, now);
+                self.actions(actions);
+                self.peer = None;
+            }
+            PeerToBroker::Hello { .. } => bail!("duplicate Hello"),
         }
         Ok(())
     }
@@ -700,6 +795,12 @@ pub fn run(path: &Path) -> Result<()> {
     ensure!(unsafe { libc::geteuid() } == 0, "broker requires root");
     let cfg = PreloginConfig::load_checked(path)?;
     config::verify_root_owned_dir(&cfg.log_dir)?;
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(io::stderr)
+        .with_max_level(tracing::Level::INFO)
+        .try_init()
+        .map_err(|e| anyhow::anyhow!("broker tracing: {e}"))?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -741,12 +842,12 @@ async fn serve_loop(
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut hup = signal(SignalKind::hangup())?;
-    let permits = Arc::new(Semaphore::new(4));
+    let root = Arc::new(Semaphore::new(1));
+    let aqua = Arc::new(Semaphore::new(3));
     let mut backstop = tokio::time::interval(Duration::from_secs(1));
     let mut deadlines = tokio::time::interval(Duration::from_millis(50));
     loop {
         tokio::select! {
-            biased;
             _ = term.recv() => break,
             _ = interrupt.recv() => break,
             _ = hup.recv() => broker.reload_credential(),
@@ -763,9 +864,11 @@ async fn serve_loop(
                     Ok((socket,_)) => socket,
                     Err(e) => { accept_error(e).await; continue; }
                 };
+                let Ok(uid) = peer_uid(socket.as_raw_fd()) else { continue };
+                let permits = if uid == 0 { &root } else { &aqua };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {continue};
                 let tx = broker.tx.clone();
-                let uid = broker.cfg.authorized_uid;
+                let uid = if uid == 0 { 0 } else { broker.cfg.authorized_uid };
                 let setup = socket.into_std().and_then(|socket| {
                     socket.set_nonblocking(false)?;
                     std::thread::Builder::new().name("peer-auth".into()).spawn(move || {
@@ -893,14 +996,16 @@ pub(super) async fn exercise_reload(
     broker.refresh();
     broker
         .core
-        .register(broker.core.generation(), PeerRole::LoginWindowHelper, 42)
+        .register(broker.core.generation(), PeerRole::LoginWindowHelper, 42, 1)
         .unwrap();
     let (stream, addr) = tcp.accept().await?;
-    let ticket = broker.core.admit(addr, Instant::now()).unwrap();
+    let (ticket, _) = broker.core.admit(addr, Instant::now()).unwrap();
     broker.connections.insert(
         ticket.conn_id,
         Connection {
             ticket,
+            peer: addr,
+            verdict_received: false,
             token: 10,
             tcp: stream.into_std()?,
             worker: None,
@@ -908,7 +1013,7 @@ pub(super) async fn exercise_reload(
         },
     );
     let drive = serve_loop(broker, rx, tcp, listener, |socket, _, tx| {
-        receive_hello(socket, PeerRole::LoginWindowHelper, 42, tx)
+        receive_hello(socket, PeerRole::LoginWindowHelper, 42, 1, tx)
     });
     let check = async {
         let mut client = client;
@@ -919,7 +1024,6 @@ pub(super) async fn exercise_reload(
             &PeerToBroker::Hello {
                 role: PeerRole::LoginWindowHelper,
                 version: PROTOCOL_VERSION,
-                manager_name: None,
             },
             &[],
         )?;
@@ -969,7 +1073,7 @@ mod tests {
         broker.apply_snapshot(Ok(snapshot.clone()));
         broker
             .core
-            .register(broker.core.generation(), PeerRole::AquaAgent, 1)
+            .register(broker.core.generation(), PeerRole::AquaAgent, 1, 1)
             .unwrap();
         for _ in 0..2 {
             broker.apply_snapshot(Ok(snapshot.clone()));
@@ -990,6 +1094,75 @@ mod tests {
     }
 
     #[test]
+    fn admission_requires_fresh_console_and_unknown_ids_disconnect_aqua() -> Result<()> {
+        let (mut broker, _rx) =
+            new_broker(Path::new("unused"), PreloginConfig::parse(config::CONFIG)?);
+        let snapshot = ConsoleSnapshot {
+            on_console_sessions: vec![ConsoleSession {
+                uid: Some(501),
+                uuid: Some(broker.cfg.authorized_uuid.clone()),
+                login_done: true,
+                audit_session_id: Some(1),
+            }],
+        };
+        broker.apply_snapshot(Ok(snapshot.clone()));
+        let generation = broker.core.generation();
+        broker
+            .core
+            .register(generation, PeerRole::AquaAgent, 42, 1)
+            .unwrap();
+        let (socket, mut aqua) = UnixStream::pair()?;
+        aqua.set_read_timeout(Some(Duration::from_secs(2)))?;
+        broker.peer = Some(Peer {
+            channel: Control { token: 1, socket },
+            pid: 42,
+            asid: 1,
+            retired: VecDeque::new(),
+            role: PeerRole::AquaAgent,
+            generation,
+            size: None,
+            ready_deadline: Instant::now(),
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        broker.apply_snapshot(Err(anyhow::anyhow!("configd")));
+        assert!(broker.accept(listener.accept()?.0).is_err());
+        assert!(broker.connections.is_empty());
+        assert_eq!(client.read(&mut [0])?, 0);
+
+        broker.apply_snapshot(Ok(snapshot));
+        let _client = TcpStream::connect(listener.local_addr()?)?;
+        broker.accept(listener.accept()?.0)?;
+        let (BrokerToPeer::AcceptConn { conn_id, .. }, _) = ipc::recv_msg_with_fds(&aqua)? else {
+            bail!("expected admission after recovery")
+        };
+        broker.event(Event::Message(
+            1,
+            PeerToBroker::AuthVerdict {
+                conn_id,
+                outcome: VerdictOutcome::Refused,
+            },
+        ))?;
+        // IronRDP can issue a final close after a failed handshake.
+        let closed = |conn_id| {
+            Event::Message(
+                1,
+                PeerToBroker::SessionClosed {
+                    conn_id,
+                    errored: false,
+                },
+            )
+        };
+        broker.event(closed(conn_id))?;
+        assert!(broker.peer.is_some());
+        assert!(broker.event(closed(conn_id + 1)).is_err());
+        assert!(broker.peer.is_none());
+        assert_eq!(aqua.read(&mut [0])?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn spawn_inherits_only_explicit_descriptors_and_environment() -> Result<()> {
         let (mut rx, tx) = UnixStream::pair()?;
         rx.set_read_timeout(Some(Duration::from_secs(3)))?;
@@ -1005,11 +1178,13 @@ mod tests {
             r#"test ! -e /dev/fd/{raw} || exit 1
             test "$HOME" = /var/empty && test "$PATH" = /usr/bin:/bin && test "$RUST_LOG" = info || exit 2
             for i in 3 4 5 6; do test -e /dev/fd/$i || exit 3; done
+            test /dev/fd/2 -ef /dev/null || exit 4
             cat <&6"#
         );
         let mut child = spawn(
             &["/bin/sh".as_ref(), "-c".as_ref(), script.as_ref()],
             Some(tx.as_raw_fd()),
+            None,
             &[sink.as_raw_fd(); 4],
         )?;
         drop(ambient);
@@ -1038,17 +1213,17 @@ mod tests {
             now,
         );
         let generation = core.generation();
-        core.register(generation, PeerRole::LoginWindowHelper, 42)
+        core.register(generation, PeerRole::LoginWindowHelper, 42, 1)
             .unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let mut client = TcpStream::connect(listener.local_addr()?)?;
         let (tcp, peer) = listener.accept()?;
         let _duplicate = tcp.try_clone()?;
-        let ticket = core.admit(peer, now).unwrap();
+        let (ticket, _) = core.admit(peer, now).unwrap();
         let conn_id = ticket.conn_id;
         let (helper, h) = UnixStream::pair()?;
         let (worker, w) = UnixStream::pair()?;
-        let child = spawn(&["/bin/sleep".as_ref(), "10".as_ref()], None, &[])?;
+        let child = spawn(&["/bin/sleep".as_ref(), "10".as_ref()], None, None, &[])?;
         let pid = child.0;
         let (tx, _rx) = mpsc::channel(8);
         let mut broker = Broker {
@@ -1066,6 +1241,8 @@ mod tests {
                     socket: h,
                 },
                 pid: 42,
+                asid: 1,
+                retired: VecDeque::new(),
                 role: PeerRole::LoginWindowHelper,
                 generation,
                 size: Some((256, 256)),
@@ -1075,6 +1252,8 @@ mod tests {
                 conn_id,
                 Connection {
                     ticket,
+                    peer,
+                    verdict_received: false,
                     token: 2,
                     tcp,
                     bridge: None,
@@ -1095,11 +1274,19 @@ mod tests {
                 PeerToBroker::AuthVerdict {
                     conn_id,
                     outcome: VerdictOutcome::Accepted,
-                    reason: None,
                 },
             )
         };
-        broker.event(verdict(1))?;
+        broker.apply_snapshot(Err(anyhow::anyhow!("configd")));
+        assert!(broker.grant(conn_id).is_err());
+        broker.apply_snapshot(Ok(ConsoleSnapshot {
+            on_console_sessions: vec![ConsoleSession {
+                uid: Some(88),
+                uuid: None,
+                login_done: false,
+                audit_session_id: Some(1),
+            }],
+        }));
         assert!(broker.connections[&conn_id].bridge.is_none());
         broker.event(verdict(2))?;
         let receive = |socket: &UnixStream| -> Result<UnixStream> {

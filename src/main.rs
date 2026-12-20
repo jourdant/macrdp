@@ -217,9 +217,6 @@ struct Args {
     /// Use only connections passed by the system broker.
     #[arg(long, group = "prelogin_role")]
     broker_socket: Option<PathBuf>,
-    #[arg(long, group = "prelogin_role", value_enum)]
-    prelogin_credential: Option<prelogin::CredentialCommand>,
-
     /// Address to bind. Defaults to loopback only — pass `0.0.0.0:3390`
     /// explicitly to accept LAN connections. Port 3389 (the standard RDP
     /// port) is privileged; 3390 is the unprivileged dev default.
@@ -1289,7 +1286,7 @@ fn read_password_file(path: &Path) -> Result<Zeroizing<String>> {
 
 /// Whether the open file has an extended access control list (any entry).
 #[cfg(target_os = "macos")]
-fn has_extended_acl(file: &fs::File) -> Result<bool> {
+pub(crate) fn has_extended_acl(file: &fs::File) -> Result<bool> {
     use std::os::fd::AsRawFd;
 
     // <sys/acl.h>; the libc crate does not declare these.
@@ -1313,6 +1310,11 @@ fn has_extended_acl(file: &fs::File) -> Result<bool> {
     // SAFETY: `acl` came from acl_get_fd_np and is not used after this.
     unsafe { acl_free(acl) };
     Ok(true)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn has_extended_acl(_: &fs::File) -> Result<bool> {
+    Ok(false)
 }
 
 /// The access rule for `--password-file`: owned by `euid` and no permission
@@ -2825,13 +2827,10 @@ fn main() -> Result<()> {
         );
     }
     if args.prelogin_helper {
-        return prelogin::helper::run(&args.prelogin_config);
+        return prelogin::helper::run();
     }
     if args.prelogin_broker {
         return prelogin::broker::run(&args.prelogin_config);
-    }
-    if let Some(command) = args.prelogin_credential {
-        return command.run(&args.prelogin_config);
     }
     // Build the tokio runtime explicitly so every worker thread starts
     // at boosted QoS (see `boost_thread_qos`). `#[tokio::main]`'s
@@ -3651,16 +3650,18 @@ fn configured_args(
     args: Args,
     argv: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Result<(Args, Vec<String>)> {
-    let Some(path) = args.config.as_deref() else {
-        return Ok((args, vec![]));
+    // Append explicit broker CLI flags last, before clap supplies defaults.
+    let (args, notes) = match args.config.as_deref() {
+        None => (args, vec![]),
+        Some(path) if args.broker_socket.is_some() => {
+            args_from_config_with_notes(path, argv.into_iter().skip(1))?
+        }
+        Some(path) => config_with_notes(path)?,
     };
-    // Preserve the direct launcher's file-only behavior. In broker mode
-    // append explicit CLI flags last, before clap supplies any defaults.
-    if args.broker_socket.is_some() {
-        args_from_config_with_notes(path, argv.into_iter().skip(1))
-    } else {
-        config_with_notes(path)
+    if args.broker_socket.is_some() && args.skip_auth {
+        anyhow::bail!("--skip-auth cannot be used with --broker-socket");
     }
+    Ok((args, notes))
 }
 
 async fn async_main(args: Args) -> Result<()> {
@@ -5436,6 +5437,27 @@ mod config_tests {
         ));
         fs::write(&path, body).unwrap();
         path
+    }
+
+    #[test]
+    fn broker_rejects_skip_auth_from_cli_and_config() {
+        let path = write_temp("broker-no-auth", "EXTRA_FLAGS=\"--skip-auth\"\n");
+        for flags in [
+            vec!["--skip-auth"],
+            vec!["--config", path.to_str().unwrap()],
+        ] {
+            let argv = ["macrdp", "--broker-socket", "/broker.sock"]
+                .into_iter()
+                .chain(flags)
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>();
+            let err = configured_args(Args::try_parse_from(&argv).unwrap(), argv).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "--skip-auth cannot be used with --broker-socket"
+            );
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

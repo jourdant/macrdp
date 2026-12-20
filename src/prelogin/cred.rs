@@ -1,20 +1,24 @@
 //! A dedicated pre-login secret. Paths must live under a broker-verified,
 //! root-controlled directory. Workers only receive a fresh read-only FD.
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+#[cfg(test)]
+use std::fs;
+use std::fs::{File, OpenOptions};
+#[cfg(test)]
+use std::io::Write;
+use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use zeroize::Zeroizing;
 
-const SECRET_BYTES: usize = 24;
-const SECRET_LEN: usize = SECRET_BYTES * 2;
+const SECRET_LEN: usize = 48;
 
-pub fn generate() -> Result<Zeroizing<String>> {
+#[cfg(test)]
+fn generate() -> Result<Zeroizing<String>> {
     use std::fmt::Write;
-    let mut random = Zeroizing::new([0u8; SECRET_BYTES]);
+    let mut random = Zeroizing::new([0u8; SECRET_LEN / 2]);
     getrandom::getrandom(&mut *random).map_err(|e| anyhow::anyhow!("OS random source: {e}"))?;
     let mut secret = Zeroizing::new(String::with_capacity(SECRET_LEN));
     for byte in random.iter() {
@@ -26,7 +30,11 @@ pub fn generate() -> Result<Zeroizing<String>> {
 fn validate(file: &File, owner: u32) -> Result<()> {
     let m = file.metadata()?;
     ensure!(
-        m.is_file() && m.uid() == owner && m.nlink() == 1 && m.mode() & 0o7777 == 0o600,
+        m.is_file()
+            && m.uid() == owner
+            && m.nlink() == 1
+            && m.mode() & 0o7777 == 0o600
+            && !crate::has_extended_acl(file)?,
         "expected private 0600 credential file"
     );
     Ok(())
@@ -40,18 +48,8 @@ fn open(path: &Path, write: bool) -> io::Result<File> {
         .open(path)
 }
 
-fn verify_parent(path: &Path) -> Result<()> {
-    let dir = path.parent().context("missing credential directory")?;
-    super::config::verify_root_owned_dir(dir)?;
-    ensure!(
-        fs::symlink_metadata(dir)?.mode() & 0o7777 == 0o700,
-        "expected private 0700 credential directory"
-    );
-    Ok(())
-}
-
 pub fn open_for_worker(path: &Path) -> Result<OwnedFd> {
-    verify_parent(path)?;
+    super::config::verify_private_parent(path)?;
     let file = open(path, false)?;
     validate(&file, 0)?;
     Ok(file.into())
@@ -81,11 +79,7 @@ fn read_owned(fd: OwnedFd, owner: u32) -> Result<Zeroizing<String>> {
     ))
 }
 
-pub fn rotate(path: &Path) -> Result<Zeroizing<String>> {
-    verify_parent(path)?;
-    rotate_owned(path, 0)
-}
-
+#[cfg(test)]
 fn rotate_owned(path: &Path, owner: u32) -> Result<Zeroizing<String>> {
     let secret = generate()?;
     let mut nonce = [0; 8];
@@ -111,11 +105,7 @@ fn rotate_owned(path: &Path, owner: u32) -> Result<Zeroizing<String>> {
     Ok(secret)
 }
 
-pub fn revoke(path: &Path) -> Result<()> {
-    verify_parent(path)?;
-    revoke_owned(path, 0)
-}
-
+#[cfg(test)]
 // Best-effort overwrite. Copy-on-write filesystems may retain older blocks.
 fn revoke_owned(path: &Path, owner: u32) -> Result<()> {
     let mut file = open(path, true)?;
@@ -125,24 +115,6 @@ fn revoke_owned(path: &Path, owner: u32) -> Result<()> {
     file.sync_all()?;
     fs::remove_file(path)?;
     Ok(())
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Status {
-    Missing,
-    Ready,
-}
-
-pub fn status(path: &Path) -> Result<Status> {
-    match open(path, false) {
-        Ok(file) => {
-            verify_parent(path)?;
-            read_fd(file.into())?;
-            Ok(Status::Ready)
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Status::Missing),
-        Err(e) => Err(e.into()),
-    }
 }
 
 #[cfg(test)]
@@ -162,7 +134,7 @@ mod tests {
     fn rotation_fresh_fds_and_revoke() {
         let path = std::env::temp_dir().join(format!("macrdp-cred-test-{}", std::process::id()));
         let uid = unsafe { libc::geteuid() };
-        assert_eq!(status(&path).unwrap(), Status::Missing);
+        assert!(!path.exists());
         let first = rotate_owned(&path, uid).unwrap();
         let from_path = || read_owned(open(&path, false).unwrap().into(), uid);
         assert_eq!(*first, *from_path().unwrap());

@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::config::{GuardSettings, PreloginConfig};
-use crate::auth_guard::{AuthGuardCore, Decision, Outcome};
+use crate::auth_guard::{guard_key, AuthGuardCore, Decision, Outcome};
 
 const MAX_PENDING: usize = 4;
 const PER_IP: usize = 2;
+const STALLED: Duration = Duration::from_secs(3);
 pub(super) const PREAUTH: Duration = Duration::from_secs(15);
 const HANDOVER: Duration = Duration::from_secs(15);
 
@@ -58,22 +59,10 @@ pub enum CloseReason {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
-    Closed {
-        reason: CloseReason,
-    },
-    LoginWindow {
-        generation: u64,
-        helper_pid: u32,
-    },
-    Transition {
-        generation: u64,
-        deadline: Instant,
-        target_uid: Option<u32>,
-    },
-    AuthorizedConsole {
-        generation: u64,
-        agent_pid: u32,
-    },
+    Closed { reason: CloseReason },
+    LoginWindow { generation: u64, helper_pid: u32 },
+    Transition { generation: u64, deadline: Instant },
+    AuthorizedConsole { generation: u64, agent_pid: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,7 +195,7 @@ impl BrokerCore {
                         && c.deadline.is_none()
                         && self.console.as_ref().is_some_and(|s| s.login_done)
                 })
-                .map(|c| (c.peer.ip().to_canonical(), now, 3));
+                .map(|c| (guard_key(c.peer.ip()), now, 3));
         } else if matches!(
             reason,
             RevokeReason::Closed(
@@ -230,11 +219,6 @@ impl BrokerCore {
             _ => State::Transition {
                 generation,
                 deadline: now + HANDOVER,
-                target_uid: self
-                    .console
-                    .as_ref()
-                    .filter(|s| s.login_done)
-                    .and_then(|s| s.uid),
             },
         };
         actions
@@ -286,9 +270,11 @@ impl BrokerCore {
         generation: u64,
         role: PeerRole,
         pid: u32,
+        asid: u32,
     ) -> Option<Vec<BrokerAction>> {
         if generation != self.generation
             || pid == 0
+            || !self.matches_asid(asid)
             || !matches!(self.state, State::Transition { .. } | State::Closed { .. })
         {
             return None;
@@ -324,6 +310,12 @@ impl BrokerCore {
         }
     }
 
+    pub(super) fn matches_asid(&self, asid: u32) -> bool {
+        self.console
+            .as_ref()
+            .is_some_and(|s| s.audit_session_id.is_none_or(|expected| expected == asid))
+    }
+
     pub(super) fn at_login_window(&self) -> bool {
         self.console
             .as_ref()
@@ -338,24 +330,44 @@ impl BrokerCore {
         }
     }
 
-    pub fn admit(&mut self, peer: SocketAddr, now: Instant) -> Result<Assignment, Reject> {
+    pub fn admit(
+        &mut self,
+        peer: SocketAddr,
+        now: Instant,
+    ) -> Result<(Assignment, Vec<BrokerAction>), Reject> {
         let (role, bucket) = match self.state {
             State::LoginWindow { .. } => (PeerRole::PreloginWorker, AuthBucket::Prelogin),
             State::AuthorizedConsole { .. } => (PeerRole::AquaAgent, AuthBucket::Desktop),
             _ => return Err(Reject::Unavailable),
         };
+        let key = guard_key(peer.ip());
         let pending = self.connections.values().filter(|c| c.deadline.is_some());
-        if pending.clone().count() >= MAX_PENDING
-            || pending
-                .filter(|c| c.peer.ip().to_canonical() == peer.ip().to_canonical())
-                .count()
-                >= PER_IP
+        if pending
+            .clone()
+            .filter(|c| guard_key(c.peer.ip()) == key)
+            .count()
+            >= PER_IP
         {
             return Err(Reject::Capacity);
         }
+        // IDs increase in admission order. A rejected newcomer must never
+        // displace anyone, and an authenticated session has no deadline.
+        let victim = if pending.clone().count() >= MAX_PENDING {
+            let stalled = pending
+                .filter(|c| guard_key(c.peer.ip()) != key)
+                .find(|c| c.deadline.is_some_and(|d| now >= d - PREAUTH + STALLED))
+                .ok_or(Reject::Capacity)?;
+            Some(stalled.assignment.conn_id)
+        } else {
+            None
+        };
         let decision = self.guard(bucket).decide(now, peer.ip());
         if decision != Decision::Accept {
             return Err(Reject::Guard(decision));
+        }
+        let mut actions = Vec::new();
+        if let Some(id) = victim {
+            self.remove(id, &mut actions);
         }
         let assignment = Assignment {
             conn_id: self.next_id,
@@ -372,7 +384,7 @@ impl BrokerCore {
                 deadline: Some(now + PREAUTH),
             },
         );
-        Ok(assignment)
+        Ok((assignment, actions))
     }
 
     fn assigned(&self, source: Assignment, conn_id: u64) -> Option<&Connection> {
@@ -403,7 +415,7 @@ impl BrokerCore {
         self.expire_handover(now);
         let outcome = match (&mut self.recent_handover, bucket, outcome) {
             (Some((operator, _, retries)), AuthBucket::Desktop, VerdictOutcome::Refused)
-                if *operator == ip.to_canonical() && *retries > 0 =>
+                if *operator == guard_key(ip) && *retries > 0 =>
             {
                 *retries -= 1;
                 VerdictOutcome::Neutral
@@ -532,7 +544,7 @@ mod tests {
         } else {
             LoginWindowHelper
         };
-        let actions = b.register(b.generation(), role, 42).unwrap();
+        let actions = b.register(b.generation(), role, 42, 100021).unwrap();
         if desktop {
             assert!(actions.is_empty());
         } else {
@@ -543,7 +555,7 @@ mod tests {
         "127.0.0.1:2345".parse().unwrap()
     }
     fn auth(b: &mut BrokerCore, t: Instant, v: VerdictOutcome) -> Assignment {
-        let a = b.admit(peer(), t).unwrap();
+        let a = b.admit(peer(), t).unwrap().0;
         b.verdict(a, a.conn_id, v, t);
         a
     }
@@ -555,24 +567,86 @@ mod tests {
     }
 
     #[test]
+    fn registration_requires_matching_console_audit_session_when_known() {
+        for (desktop, role) in [(false, LoginWindowHelper), (true, AquaAgent)] {
+            let mut b = core("");
+            let mut console = snapshot(desktop);
+            b.console_changed(console.clone(), Instant::now());
+            assert!(b.register(b.generation(), role, 42, 100022).is_none());
+            assert!(b.register(b.generation(), role, 42, 100021).is_some());
+            console.on_console_sessions[0].audit_session_id = None;
+            b.console_changed(console, Instant::now());
+            assert!(b.register(b.generation(), role, 42, 100022).is_some());
+        }
+    }
+
+    #[test]
+    fn ipv6_prefix_shares_slots_and_handover() {
+        let t = Instant::now();
+        let mut b = core("GUARD_LOCKOUT_THRESHOLD=1");
+        activate(&mut b, false, t);
+        let addresses =
+            ["[2001:db8::1]:1", "[2001:db8::2]:2", "[2001:db8::3]:3"].map(|p| p.parse().unwrap());
+        let a = b.admit(addresses[0], t).unwrap().0;
+        b.admit(addresses[1], t).unwrap();
+        assert_eq!(b.admit(addresses[2], t), Err(Reject::Capacity));
+        b.verdict(a, a.conn_id, Accepted, t);
+        activate(&mut b, true, t);
+        let a = b.admit(addresses[2], t).unwrap().0;
+        b.verdict(a, a.conn_id, Refused, t);
+        assert!(b.admit(addresses[1], t).is_ok());
+    }
+
+    #[test]
+    fn only_guard_approved_newcomers_evict_oldest_stalled_other_prefix() {
+        for desktop in [false, true] {
+            let t = Instant::now();
+            let mut b = core("GUARD_LOCKOUT_THRESHOLD=1");
+            activate(&mut b, desktop, t);
+            auth(&mut b, t, Refused);
+            let first = "[2001:db8::1]:1".parse().unwrap();
+            b.admit(first, t).unwrap();
+            for p in ["10.0.0.2:1", "10.0.0.2:2", "10.0.0.3:1"] {
+                b.admit(p.parse().unwrap(), t).unwrap();
+            }
+            assert_eq!(
+                b.admit(first, t + STALLED - Duration::from_millis(1)),
+                Err(Reject::Capacity)
+            );
+            assert!(matches!(
+                b.admit(peer(), t + STALLED),
+                Err(Reject::Guard(_))
+            ));
+            assert_eq!(
+                b.admit("10.0.0.2:3".parse().unwrap(), t + STALLED),
+                Err(Reject::Capacity)
+            );
+            let (_, actions) = b
+                .admit("[2001:db8::2]:2".parse().unwrap(), t + STALLED)
+                .unwrap();
+            let mut expected = vec![ShutdownConn { conn_id: 3 }];
+            if !desktop {
+                expected.push(KillWorker { conn_id: 3 });
+            }
+            assert_eq!(actions, expected);
+            assert_eq!(b.connections.len(), MAX_PENDING);
+            assert!(b.connections.contains_key(&2));
+        }
+    }
+
+    #[test]
     fn boot_registration_logout_and_stale_peers() {
         let t = Instant::now();
         let mut b = core("");
         assert_eq!(b.admit(peer(), t), Err(Reject::Unavailable));
-        assert!(b.register(0, LoginWindowHelper, 42).is_none());
+        assert!(b.register(0, LoginWindowHelper, 42, 100021).is_none());
         b.console_changed(snapshot(false), t);
-        assert!(matches!(
-            b.state(),
-            State::Transition {
-                target_uid: None,
-                ..
-            }
-        ));
+        assert!(matches!(b.state(), State::Transition { .. }));
         assert_eq!(b.admit(peer(), t), Err(Reject::Unavailable));
-        assert!(b.register(1, AquaAgent, 42).is_none());
-        assert!(b.register(1, PreloginWorker, 42).is_none());
+        assert!(b.register(1, AquaAgent, 42, 100021).is_none());
+        assert!(b.register(1, PreloginWorker, 42, 100021).is_none());
         activate(&mut b, false, t);
-        assert!(b.register(1, LoginWindowHelper, 43).is_none());
+        assert!(b.register(1, LoginWindowHelper, 43, 100021).is_none());
         let a = auth(&mut b, t, Accepted);
         let actions = b.console_changed(snapshot(true), t);
         assert_eq!(
@@ -587,19 +661,13 @@ mod tests {
                 SetSleepAssertion(false)
             ]
         );
-        assert!(matches!(
-            b.state(),
-            State::Transition {
-                target_uid: Some(501),
-                ..
-            }
-        ));
-        assert!(b.register(1, AquaAgent, 42).is_none());
-        assert!(b.register(2, LoginWindowHelper, 42).is_none());
+        assert!(matches!(b.state(), State::Transition { .. }));
+        assert!(b.register(1, AquaAgent, 42, 100021).is_none());
+        assert!(b.register(2, LoginWindowHelper, 42, 100021).is_none());
         activate(&mut b, true, t);
         assert!(b.peer_exited(1, 42, t).is_empty());
         assert!(b.session_closed(a, 1, true, t).is_empty());
-        let desktop = b.admit(peer(), t).unwrap();
+        let desktop = b.admit(peer(), t).unwrap().0;
         assert_eq!(desktop.role, AquaAgent);
         assert!(b.verdict(desktop, 2, Accepted, t).is_empty());
         let actions = b.console_changed(snapshot(false), t);
@@ -613,13 +681,7 @@ mod tests {
                 }
             ]
         );
-        assert!(matches!(
-            b.state(),
-            State::Transition {
-                target_uid: None,
-                ..
-            }
-        ));
+        assert!(matches!(b.state(), State::Transition { .. }));
         activate(&mut b, false, t);
         assert!(matches!(
             b.state(),
@@ -652,7 +714,7 @@ mod tests {
                         reason: CloseReason::UnauthorizedConsoleUser
                     }
                 );
-                assert!(b.register(b.generation(), AquaAgent, 42).is_none());
+                assert!(b.register(b.generation(), AquaAgent, 42, 100021).is_none());
                 assert_eq!(b.admit(peer(), t), Err(Reject::Unavailable));
             }
         }
@@ -670,7 +732,7 @@ mod tests {
         partial.on_console_sessions[0].uid = Some(501);
         for bad in [multiple, ConsoleSnapshot::default(), partial] {
             activate(&mut b, true, t);
-            let a = b.admit(peer(), t).unwrap();
+            let a = b.admit(peer(), t).unwrap().0;
             assert!(b
                 .console_changed(bad, t)
                 .contains(&ShutdownConn { conn_id: a.conn_id }));
@@ -701,7 +763,7 @@ mod tests {
                 reason: CloseReason::TransitionExpired
             }
         );
-        assert!(b.register(1, AquaAgent, 42).is_none());
+        assert!(b.register(1, AquaAgent, 42, 100021).is_none());
         activate(&mut b, true, t + HANDOVER);
         assert_eq!(
             b.state(),
@@ -734,7 +796,7 @@ mod tests {
         let t = Instant::now();
         let mut b = core("GUARD_LOCKOUT_THRESHOLD=1");
         activate(&mut b, false, t);
-        let a = b.admit(peer(), t).unwrap();
+        let a = b.admit(peer(), t).unwrap().0;
         assert!(b.peer_exited(1, 43, t).is_empty());
         assert!(b.peer_exited(1, 42, t).contains(&KillWorker { conn_id: 1 }));
         assert!(b.worker_crashed(a, t).is_empty());
@@ -754,8 +816,8 @@ mod tests {
         let t = Instant::now();
         let mut b = core("");
         activate(&mut b, false, t);
-        let a = b.admit(peer(), t).unwrap();
-        let z = b.admit("127.0.0.1:2".parse().unwrap(), t).unwrap();
+        let a = b.admit(peer(), t).unwrap().0;
+        let z = b.admit("127.0.0.1:2".parse().unwrap(), t).unwrap().0;
         assert_eq!(
             b.admit("[::ffff:127.0.0.1]:3".parse().unwrap(), t),
             Err(Reject::Capacity)
@@ -775,7 +837,7 @@ mod tests {
         assert!(b.verdict(z, 2, Accepted, t).is_empty());
         assert!(b.tick(t + PREAUTH).is_empty());
         b.session_closed(z, 2, false, t + PREAUTH);
-        let a = b.admit(peer(), t + PREAUTH).unwrap();
+        let a = b.admit(peer(), t + PREAUTH).unwrap().0;
         b.admit(peer(), t + PREAUTH).unwrap();
         assert_eq!(
             b.verdict(a, 5, Accepted, t + PREAUTH * 2),
@@ -794,7 +856,7 @@ mod tests {
             let mut b = core("GUARD_LOCKOUT_THRESHOLD=1");
             activate(&mut b, desktop, t);
             let incumbent = auth(&mut b, t, Accepted);
-            let wrong = b.admit("10.0.0.1:1".parse().unwrap(), t).unwrap();
+            let wrong = b.admit("10.0.0.1:1".parse().unwrap(), t).unwrap().0;
             let actions = b.verdict(wrong, 2, Refused, t);
             assert_eq!(actions[0], ShutdownConn { conn_id: 2 });
             assert_eq!(actions.len(), if desktop { 1 } else { 2 });
@@ -803,8 +865,8 @@ mod tests {
                 Err(Reject::Guard(_))
             ));
             assert!(b.connections[&incumbent.conn_id].deadline.is_none());
-            let winner = b.admit("127.0.0.1:3".parse().unwrap(), t).unwrap();
-            let other = b.admit("127.0.0.1:4".parse().unwrap(), t).unwrap();
+            let winner = b.admit("127.0.0.1:3".parse().unwrap(), t).unwrap().0;
+            let other = b.admit("127.0.0.1:4".parse().unwrap(), t).unwrap().0;
             let actions = b.verdict(winner, 3, Accepted, t);
             let mut expected = vec![];
             for id in [1, 4] {
@@ -832,13 +894,16 @@ mod tests {
             auth(&mut b, t, Accepted);
             activate(&mut b, true, t);
             let other = "10.0.0.1:2".parse().unwrap();
-            let bad = b.admit(other, t).unwrap();
+            let bad = b.admit(other, t).unwrap().0;
             b.verdict(bad, bad.conn_id, Refused, t);
             assert!(matches!(b.admit(other, t), Err(Reject::Guard(_))));
             let now = match scenario {
                 "count" => {
                     for _ in 0..3 {
-                        let a = b.admit("[::ffff:127.0.0.1]:4".parse().unwrap(), t).unwrap();
+                        let a = b
+                            .admit("[::ffff:127.0.0.1]:4".parse().unwrap(), t)
+                            .unwrap()
+                            .0;
                         b.verdict(a, a.conn_id, Refused, t);
                     }
                     t
@@ -859,8 +924,8 @@ mod tests {
         let t = Instant::now();
         let mut b = core("GUARD_LOCKOUT_THRESHOLD=1");
         activate(&mut b, false, t);
-        let a = b.admit(peer(), t).unwrap();
-        let z = b.admit("10.0.0.2:3".parse().unwrap(), t).unwrap();
+        let a = b.admit(peer(), t).unwrap().0;
+        let z = b.admit("10.0.0.2:3".parse().unwrap(), t).unwrap().0;
         for invalid in [
             Assignment {
                 role: AquaAgent,
@@ -903,7 +968,7 @@ mod tests {
         auth(&mut b, t, Refused);
         auth(&mut b, t, Neutral);
         for errored in [true, false] {
-            let a = b.admit(peer(), t).unwrap();
+            let a = b.admit(peer(), t).unwrap().0;
             b.session_closed(a, a.conn_id, errored, t);
         }
         assert_eq!(
@@ -924,7 +989,7 @@ mod tests {
         activate(&mut b, false, t);
         let a = auth(&mut b, t, Accepted);
         b.worker_crashed(a, t);
-        let z = b.admit(peer(), t).unwrap();
+        let z = b.admit(peer(), t).unwrap().0;
         assert_eq!(b.worker_crashed(z, t), [ShutdownConn { conn_id: 2 }]);
         assert!(b.worker_crashed(z, t).is_empty());
         auth(&mut b, t, Refused);

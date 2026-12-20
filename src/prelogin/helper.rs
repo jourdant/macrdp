@@ -1,7 +1,7 @@
 //! LoginWindow agent. Only the mutually authenticated daemon may attach
 //! an anonymous bridge. The agent never handles network data or secrets.
 #[cfg(not(target_os = "macos"))]
-pub fn run(_: &std::path::Path) -> anyhow::Result<()> {
+pub fn run() -> anyhow::Result<()> {
     anyhow::bail!("LoginWindow requires macOS")
 }
 
@@ -10,13 +10,14 @@ pub use mac::run;
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use std::io::{self, Write};
+    use std::io::{self, Read, Write};
     use std::net::Shutdown;
+    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::ptr;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use anyhow::{ensure, Context, Result};
     use core_foundation::base::{CFRelease, CFTypeRef};
@@ -124,8 +125,8 @@ mod mac {
             )
         }
 
-        fn input(self, mut reader: UnixStream) {
-            let mut held = None;
+        fn input(self, mut reader: InputReader) {
+            let mut held = [false; 3];
             let mut point = self.point(0, 0);
             while let Ok(message) = WorkerToHelper::read_from(&mut reader) {
                 if !ipc::is_login_window_active() {
@@ -138,7 +139,7 @@ mod mac {
                     let event = match message {
                         WorkerToHelper::Stop => break,
                         WorkerToHelper::MouseMove { x, y } => {
-                            let (kind, button) = match held {
+                            let (kind, button) = match held.iter().position(|&down| down) {
                                 Some(0) => (6, 0),
                                 Some(1) => (7, 1),
                                 Some(2) => (27, 2),
@@ -157,7 +158,7 @@ mod mac {
                                 (2, false) => 26,
                                 _ => break,
                             };
-                            held = down.then_some(button);
+                            held[usize::from(button)] = down;
                             point = self.point(x, y);
                             CGEventCreateMouseEvent(ptr::null(), kind, point, button.into())
                         }
@@ -188,7 +189,10 @@ mod mac {
                     CFRelease(event);
                 }
             }
-            if let Some(button) = held {
+            for (button, down) in (0_u32..).zip(held) {
+                if !down || !ipc::is_login_window_active() {
+                    continue;
+                }
                 let kind = match button {
                     0 => 2,
                     1 => 4,
@@ -196,14 +200,14 @@ mod mac {
                 };
                 // SAFETY: same retained event and NULL source as above.
                 unsafe {
-                    let event = CGEventCreateMouseEvent(ptr::null(), kind, point, button.into());
+                    let event = CGEventCreateMouseEvent(ptr::null(), kind, point, button);
                     if !event.is_null() {
                         CGEventPost(0, event);
                         CFRelease(event);
                     }
                 }
             }
-            let _ = reader.shutdown(Shutdown::Both);
+            let _ = reader.0.shutdown(Shutdown::Both);
         }
 
         fn frame(self, sample: CMSampleBuffer, seq: u64, writer: UnixStream) -> Result<()> {
@@ -239,16 +243,26 @@ mod mac {
                 bgra,
             };
             let result = if ipc::is_login_window_active() {
-                message.write_to(&mut FrameWriter {
+                let mut output = FrameWriter {
                     writer,
                     started: false,
-                })
+                    deadline: Instant::now() + Duration::from_secs(3),
+                };
+                match message.write_to(&mut output) {
+                    // Only a record with no bytes on the wire can be skipped.
+                    Err(e)
+                        if !output.started
+                            && e.downcast_ref::<io::Error>().is_some_and(slow_write) =>
+                    {
+                        Ok(())
+                    }
+                    result => result,
+                }
             } else {
                 Err(anyhow::anyhow!("LoginWindow ended"))
             };
-            if let HelperToWorker::Frame { bgra, .. } = &mut message {
-                bgra.zeroize();
-            }
+            let HelperToWorker::Frame { bgra, .. } = &mut message;
+            bgra.zeroize();
             result
         }
 
@@ -260,8 +274,10 @@ mod mac {
         }
 
         async fn capture_session(self, socket: UnixStream) -> Result<()> {
-            socket.set_write_timeout(Some(Duration::from_secs(1)))?;
-            let reader = socket.try_clone()?;
+            // O_NONBLOCK is shared by both halves. Even a single large
+            // blocking send can exceed a deadline if the reader trickles.
+            socket.set_nonblocking(true)?;
+            let reader = InputReader(socket.try_clone()?);
             let filter = self.filter()?;
             let config = SCStreamConfiguration::new()
                 .with_width(self.width.into())
@@ -302,12 +318,26 @@ mod mac {
             stream.start_capture()?;
             let session = Session { socket, stream };
             let mut input = tokio::task::spawn_blocking(move || self.input(reader));
+            let result = tokio::select! {
+                result = &mut input => return Ok(result?),
+                result = self.frames(&session, stopped, latest) => result,
+            };
+            let _ = session.socket.shutdown(Shutdown::Both);
+            input.await?;
+            result
+        }
+
+        async fn frames(
+            self,
+            session: &Session,
+            stopped: Arc<Notify>,
+            latest: Arc<Mutex<Option<CMSampleBuffer>>>,
+        ) -> Result<()> {
             let mut interval = tokio::time::interval(Duration::from_millis(100));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut seq = 0;
             loop {
                 tokio::select! {
-                    _ = &mut input => return Ok(()),
                     _ = stopped.notified() => anyhow::bail!("SCK stopped"),
                     _ = interval.tick() => {}
                 }
@@ -316,14 +346,35 @@ mod mac {
                 if let Some(sample) = sample {
                     seq += 1;
                     let writer = session.socket.try_clone()?;
-                    if let Err(e) =
-                        tokio::task::spawn_blocking(move || self.frame(sample, seq, writer)).await?
-                    {
-                        if e.downcast_ref::<io::Error>().is_some_and(slow_write) {
-                            continue;
-                        }
-                        return Err(e);
+                    tokio::task::spawn_blocking(move || self.frame(sample, seq, writer)).await??;
+                }
+            }
+        }
+    }
+
+    fn wait_for(socket: &UnixStream, events: i16, timeout_ms: i32) -> io::Result<()> {
+        let mut fd = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        // SAFETY: the borrowed socket and one pollfd live through the call.
+        if unsafe { libc::poll(&mut fd, 1, timeout_ms) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    // Preserve read_exact semantics for fragmented input on a nonblocking socket.
+    struct InputReader(UnixStream);
+    impl Read for InputReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            loop {
+                match self.0.read(buf) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        wait_for(&self.0, libc::POLLIN, -1)?
                     }
+                    result => return result,
                 }
             }
         }
@@ -342,12 +393,26 @@ mod mac {
     struct FrameWriter {
         writer: UnixStream,
         started: bool,
+        deadline: Instant,
     }
     impl Write for FrameWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             loop {
+                let remaining = self.deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "partial frame write timed out",
+                    ));
+                }
                 match self.writer.write(buf) {
-                    Err(e) if self.started && slow_write(&e) => continue,
+                    Err(e) if self.started && slow_write(&e) => {
+                        wait_for(
+                            &self.writer,
+                            libc::POLLOUT,
+                            remaining.as_millis().max(1) as i32,
+                        )?;
+                    }
                     Ok(n) => {
                         self.started |= n > 0;
                         return Ok(n);
@@ -362,6 +427,41 @@ mod mac {
         }
     }
 
+    #[test]
+    fn fragmented_nonblocking_input_wakes_on_shutdown() -> io::Result<()> {
+        let (socket, mut sender) = UnixStream::pair()?;
+        socket.set_nonblocking(true)?;
+        let mut input = InputReader(socket.try_clone()?);
+        let thread = std::thread::spawn(move || {
+            let mut buf = [0; 2];
+            input.read_exact(&mut buf)?;
+            assert_eq!(buf, [1, 2]);
+            input.read(&mut buf)
+        });
+        sender.write_all(&[1])?;
+        sender.write_all(&[2])?;
+        sender.shutdown(Shutdown::Write)?;
+        assert_eq!(thread.join().unwrap()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_write_deadline_is_fatal() -> io::Result<()> {
+        let (writer, _stalled) = UnixStream::pair()?;
+        writer.set_nonblocking(true)?;
+        let mut output = FrameWriter {
+            writer,
+            started: false,
+            deadline: Instant::now() + Duration::from_millis(100),
+        };
+        output.write_all(b"header")?;
+        let error = output.write_all(&vec![0; 4 * 1024 * 1024]).unwrap_err();
+        assert!(output.started);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "partial frame write timed out");
+        Ok(())
+    }
+
     struct Session {
         socket: UnixStream,
         stream: SCStream,
@@ -373,7 +473,7 @@ mod mac {
         }
     }
 
-    pub fn run(_path: &Path) -> Result<()> {
+    pub fn run() -> Result<()> {
         ensure!(unsafe { libc::geteuid() } == 0, "helper requires root");
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let (control, _, fds) = loop {
@@ -447,20 +547,28 @@ mod mac {
                         }
                     };
                     let Some(bridge) = bridge else { break };
-                    tokio::select! {
+                    // Dropping a future does not cancel spawn_blocking. Shut down
+                    // every socket clone, then join input cleanup before reuse.
+                    let shutdown = bridge.try_clone()?;
+                    let capture = screen.capture(bridge);
+                    tokio::pin!(capture);
+                    let result = tokio::select! {
                         _ = term.recv() => break,
-                        next = rx.recv() => match next {
-                            Some(next) => pending = Some(next),
-                            None => break,
-                        },
-                        result = screen.capture(bridge) => if let Err(e) = result {
-                            let fault = PeerToBroker::HelperError {
-                                code: "capture".into(),
-                                message: e.to_string(),
-                            };
-                            let _ = ipc::send_msg_with_fds(&control, &fault, &[]);
-                            return Err(e);
+                        next = rx.recv() => {
+                            let Some(next) = next else { break };
+                            pending = Some(next);
+                            let _ = shutdown.shutdown(Shutdown::Both);
+                            capture.await
                         }
+                        result = &mut capture => result,
+                    };
+                    if let Err(e) = result {
+                        let fault = PeerToBroker::HelperError {
+                            code: "capture".into(),
+                            message: e.to_string(),
+                        };
+                        let _ = ipc::send_msg_with_fds(&control, &fault, &[]);
+                        return Err(e);
                     }
                 }
                 Ok(())

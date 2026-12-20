@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
@@ -71,14 +71,6 @@ impl PreloginConfig {
                 .map(String::from)
                 .with_context(|| format!("missing {key}"))
         };
-        let path = |s: String| -> Result<PathBuf> {
-            let p = PathBuf::from(s);
-            ensure!(
-                p.is_absolute() && !p.components().any(|c| c == Component::ParentDir),
-                "expected absolute path without .."
-            );
-            Ok(p)
-        };
         let seconds = |value: String| -> Result<Duration> {
             let n = value.parse::<u64>()?;
             ensure!((1..=u32::MAX as u64).contains(&n), "invalid guard duration");
@@ -88,26 +80,15 @@ impl PreloginConfig {
             authorized_user: get("AUTHORIZED_USER", None)?,
             authorized_uid: get("AUTHORIZED_UID", None)?.parse()?,
             authorized_uuid: get("AUTHORIZED_UUID", None)?,
-            bind: get("BIND", Some("0.0.0.0:3390"))?
-                .parse()
-                .context("invalid BIND")?,
-            tls_cert: path(get(
-                "TLS_CERT",
-                Some(&format!("{PRELOGIN_DIR}/tls/cert.pem")),
-            )?)?,
-            tls_key: path(get(
-                "TLS_KEY",
-                Some(&format!("{PRELOGIN_DIR}/tls/key.pem")),
-            )?)?,
+            bind: get("BIND", None)?.parse().context("invalid BIND")?,
+            tls_cert: Path::new(PRELOGIN_DIR).join("tls/cert.pem"),
+            tls_key: Path::new(PRELOGIN_DIR).join("tls/key.pem"),
             prelogin_user: get("PRELOGIN_USER", Some(DEFAULT_PRELOGIN_USER))?,
-            prelogin_cred_file: path(get(
-                "PRELOGIN_CRED_FILE",
-                Some(&format!("{PRELOGIN_DIR}/cred/prelogin.cred")),
-            )?)?,
-            worker_user: get("WORKER_USER", Some("_macrdp"))?,
+            prelogin_cred_file: Path::new(PRELOGIN_DIR).join("cred/prelogin.cred"),
+            worker_user: "_macrdp".into(),
             worker_uid: get("WORKER_UID", None)?.parse()?,
             worker_gid: get("WORKER_GID", None)?.parse()?,
-            log_dir: path(get("LOG_DIR", Some("/Library/Logs/macrdp"))?)?,
+            log_dir: "/Library/Logs/macrdp".into(),
             guard: GuardSettings {
                 rate_max: get("GUARD_RATE_MAX", Some("10"))?.parse()?,
                 rate_window: seconds(get("GUARD_RATE_WINDOW_SECS", Some("60"))?)?,
@@ -143,17 +124,26 @@ impl PreloginConfig {
 
     pub fn load_checked(path: &Path) -> Result<Self> {
         verify_root_owned_file(path)?;
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
         let meta = file.metadata()?;
         ensure!(
-            meta.is_file() && trusted(meta.uid(), meta.mode()) && meta.mode() & 0o7777 == 0o644,
+            meta.is_file()
+                && trusted(meta.uid(), meta.mode())
+                && meta.mode() & 0o7777 == 0o644
+                && !crate::has_extended_acl(&file)?,
             "expected root-owned 0644 pre-login config"
         );
         let mut s = String::new();
-        file.read_to_string(&mut s)?;
+        const MAX_CONFIG: u64 = 64 * 1024;
+        ensure!(meta.len() <= MAX_CONFIG, "oversized pre-login config");
+        (&file).take(MAX_CONFIG).read_to_string(&mut s)?;
+        ensure!(
+            file.metadata()?.len() <= MAX_CONFIG,
+            "oversized pre-login config"
+        );
         Self::parse(&s)
     }
 }
@@ -165,13 +155,32 @@ fn trusted(uid: u32, mode: u32) -> bool {
 pub fn verify_root_owned_dir(path: &Path) -> Result<()> {
     ensure!(path.is_absolute(), "expected absolute directory path");
     for dir in path.ancestors() {
-        let meta = fs::symlink_metadata(dir)?;
+        let meta = if dir.starts_with(PRELOGIN_DIR) {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(dir)?;
+            ensure!(!crate::has_extended_acl(&file)?, "ACL on {}", dir.display());
+            file.metadata()?
+        } else {
+            fs::symlink_metadata(dir)?
+        };
         ensure!(
             meta.is_dir() && trusted(meta.uid(), meta.mode()),
             "untrusted directory {}",
             dir.display()
         );
     }
+    Ok(())
+}
+
+pub(super) fn verify_private_parent(path: &Path) -> Result<()> {
+    let dir = path.parent().context("missing secret directory")?;
+    verify_root_owned_dir(dir)?;
+    ensure!(
+        fs::symlink_metadata(dir)?.mode() & 0o7777 == 0o700,
+        "expected private 0700 secret directory"
+    );
     Ok(())
 }
 
@@ -192,6 +201,7 @@ AUTHORIZED_UID=501
 AUTHORIZED_UUID=12345678-1234-1234-1234-123456789ABC
 WORKER_UID=300
 WORKER_GID=301
+BIND=127.0.0.1:3390
 ";
 
 #[cfg(test)]
@@ -210,16 +220,28 @@ mod tests {
         assert_eq!(cfg.worker_user, "_macrdp");
         assert_eq!(cfg.tls_key, Path::new(PRELOGIN_DIR).join("tls/key.pem"));
         let cfg = PreloginConfig::parse(&format!(
-            "{CONFIG}# settings\nBIND=[::1]:3391\nGUARD_RATE_MAX=7\nLOG_DIR=/a b"
+            "{}# settings\nGUARD_RATE_MAX=7",
+            CONFIG.replace("127.0.0.1:3390", "[::1]:3391")
         ))
         .unwrap();
         assert_eq!(cfg.bind.port(), 3391);
         assert_eq!(cfg.guard.rate_max, 7);
-        assert_eq!(cfg.log_dir, Path::new("/a b"));
+        assert_eq!(cfg.log_dir, Path::new("/Library/Logs/macrdp"));
     }
 
     #[test]
     fn rejects_unknown_duplicate_or_invalid_values() {
+        assert!(PreloginConfig::parse(&CONFIG.replace("BIND=127.0.0.1:3390", "")).is_err());
+        for key in [
+            "TLS_CERT",
+            "TLS_KEY",
+            "PRELOGIN_CRED_FILE",
+            "WORKER_USER",
+            "LOG_DIR",
+        ] {
+            let err = PreloginConfig::parse(&format!("{CONFIG}{key}=/tmp/foo")).unwrap_err();
+            assert_eq!(err.to_string(), format!("unknown key {key}"));
+        }
         for line in [
             "PASSWORD=secret",
             "AUTHORIZED_UID=501",

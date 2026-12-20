@@ -32,7 +32,6 @@ pub(super) fn hello(path: &Path, role: PeerRole) -> Result<(UnixStream, String, 
         &PeerToBroker::Hello {
             role,
             version: PROTOCOL_VERSION,
-            manager_name: None,
         },
         &[],
     )?;
@@ -262,7 +261,6 @@ impl ConnectionHandler for BrokerVerdictHook {
             } else {
                 VerdictOutcome::Refused
             },
-            reason: (!success).then(|| "CredSSP refused".into()),
         });
     }
     fn on_disconnected(

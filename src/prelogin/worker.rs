@@ -60,6 +60,8 @@ pub fn run(path: &Path, width: u16, height: u16) -> Result<()> {
     let [control, cert, key, secret] = [3, 4, 5, 6].map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
     let tls = crate::make_tls_acceptor_from_pem_bytes(&pem(cert)?, &pem(key)?)?;
     let password = cred::read_fd(secret)?;
+    #[cfg(target_os = "macos")]
+    restrict_worker()?;
     let source = BrokerSource::from_worker_fd(control)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -71,6 +73,44 @@ pub fn run(path: &Path, width: u16, height: u16) -> Result<()> {
             password,
             DesktopSize { width, height },
         ))
+}
+
+// Apply before starting the control reader or Tokio, after closing the
+// credential and TLS descriptors. Only the broker can supply connected sockets.
+#[cfg(target_os = "macos")]
+pub(super) fn restrict_worker() -> Result<()> {
+    #[link(name = "sandbox")]
+    unsafe extern "C" {
+        fn sandbox_init(
+            profile: *const libc::c_char,
+            flags: u64,
+            error: *mut *mut libc::c_char,
+        ) -> i32;
+        fn sandbox_free_error(error: *mut libc::c_char);
+    }
+    let limit = libc::rlimit {
+        rlim_cur: 64,
+        rlim_max: 64,
+    };
+    let profile = cr#"(version 1)
+        (deny default)
+        (allow sysctl-read)
+        (allow mach-lookup (global-name "com.apple.system.logger"))"#;
+    let mut error = std::ptr::null_mut();
+    // SAFETY: the limit and nul-terminated inline profile live through each
+    // call. Seatbelt owns any diagnostic until sandbox_free_error.
+    unsafe {
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        if sandbox_init(profile.as_ptr(), 0, &mut error) != 0 {
+            if !error.is_null() {
+                sandbox_free_error(error);
+            }
+            anyhow::bail!("cannot sandbox pre-login worker");
+        }
+    }
+    Ok(())
 }
 
 struct ExactUsernameValidator(String);
@@ -110,6 +150,8 @@ pub(super) async fn serve(
         })
         .with_display_handler(display)
         .with_connection_policy(ConnectionPolicy::Reject)
+        .with_max_static_channel_message_size(64 * 1024)
+        .with_max_dynamic_channel_message_size(64 * 1024)
         .with_auto_reconnect_cookie(None)
         .with_auto_reconnect_on_request(false)
         .with_honor_client_desktop_size(None)

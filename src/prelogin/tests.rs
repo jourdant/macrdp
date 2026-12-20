@@ -18,6 +18,10 @@ use tokio::net::{TcpListener, TcpStream};
 const PASSWORD: &str = "mock login secret";
 
 async fn forward(control: &UnixStream, conn_id: u64) -> Result<TcpStream> {
+    Ok(forward_retained(control, conn_id).await?.0)
+}
+
+async fn forward_retained(control: &UnixStream, conn_id: u64) -> Result<(TcpStream, TcpStream)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let client = TcpStream::connect(listener.local_addr()?).await?;
     let (server, peer) = listener.accept().await?;
@@ -26,7 +30,7 @@ async fn forward(control: &UnixStream, conn_id: u64) -> Result<TcpStream> {
         &BrokerToPeer::AcceptConn { conn_id, peer },
         &[server.as_raw_fd()],
     )?;
-    Ok(client)
+    Ok((client, server))
 }
 
 async fn receive(control: &UnixStream) -> Result<PeerToBroker> {
@@ -42,6 +46,64 @@ fn test_tls() -> Result<crate::TlsMaterial> {
     )
 }
 
+// Seatbelt is process-wide and irreversible. Run the real worker stack in
+// a fresh test process, with its control socket passed as standard input.
+#[cfg(target_os = "macos")]
+fn launch_worker(worker: UnixStream) -> Result<tokio::task::JoinHandle<Result<()>>> {
+    use std::os::fd::OwnedFd;
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "prelogin::tests::sandbox_child", "--nocapture"])
+        .env("MACRDP_SANDBOX_CHILD", "1")
+        .stdin(OwnedFd::from(worker))
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    Ok(tokio::task::spawn_blocking(move || {
+        anyhow::ensure!(child.wait()?.success(), "sandboxed worker failed");
+        Ok(())
+    }))
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sandbox_child() -> Result<()> {
+    use std::os::fd::AsFd;
+    if std::env::var_os("MACRDP_SANDBOX_CHILD").is_none() {
+        return Ok(());
+    }
+    let control = std::io::stdin().as_fd().try_clone_to_owned()?;
+    let tls = test_tls()?;
+    super::worker::restrict_worker()?;
+    assert!(std::fs::File::open("/etc/hosts").is_err());
+    assert!(std::net::TcpListener::bind("127.0.0.1:0").is_err());
+    let source = BrokerSource::from_worker_fd(control)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(test_worker(source, tls))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn launch_worker(worker: UnixStream) -> Result<tokio::task::JoinHandle<Result<()>>> {
+    Ok(tokio::task::spawn_local(test_worker(
+        BrokerSource::from_worker_fd(worker.into())?,
+        test_tls()?,
+    )))
+}
+
+async fn test_worker(source: BrokerSource, tls: crate::TlsMaterial) -> Result<()> {
+    super::worker::serve(
+        source,
+        tls,
+        USER.into(),
+        String::from(PASSWORD).into(),
+        ironrdp_server::DesktopSize {
+            width: 256,
+            height: 256,
+        },
+    )
+    .await
+}
+
 async fn exercise(name: &str, pass: &str, nla: bool) -> Result<()> {
     let local = tokio::task::LocalSet::new();
     tokio::time::timeout(
@@ -49,19 +111,10 @@ async fn exercise(name: &str, pass: &str, nla: bool) -> Result<()> {
         local.run_until(async {
             let (control, worker) = UnixStream::pair()?;
             control.set_read_timeout(Some(Duration::from_secs(5)))?;
-            let source = BrokerSource::from_worker_fd(worker.into())?;
-            let tls = test_tls()?;
-            let task = tokio::task::spawn_local(super::worker::serve(
-                source,
-                tls,
-                USER.into(),
-                String::from(PASSWORD).into(),
-                ironrdp_server::DesktopSize {
-                    width: 256,
-                    height: 256,
-                },
-            ));
-            let client = forward(&control, 7).await?;
+            let task = launch_worker(worker)?;
+            // Match the broker: keep its TCP descriptor live while the new
+            // process starts and receives its copy via SCM_RIGHTS.
+            let (client, _retained) = forward_retained(&control, 7).await?;
             let mut config = crate::conn_test::client_config(640, 480);
             config.enable_credssp = nla;
             config.enable_tls = !nla;
