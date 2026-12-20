@@ -21,6 +21,37 @@ pub mod broker {
         anyhow::bail!("broker requires macOS")
     }
 }
+// The daemon only runs on Darwin. Exercise the same socket policy in Linux CI.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn set_keepalive(stream: &std::net::TcpStream) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "macos")]
+    let idle = libc::TCP_KEEPALIVE;
+    #[cfg(target_os = "linux")]
+    let idle = libc::TCP_KEEPIDLE;
+    for (level, option, value) in [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1_i32),
+        (libc::IPPROTO_TCP, idle, 15),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 5),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3),
+    ] {
+        // SAFETY: each option takes a single C int, copied during the call.
+        if unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                level,
+                option,
+                std::ptr::from_ref(&value).cast(),
+                std::mem::size_of_val(&value) as _,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 pub mod broker_source;
 pub mod helper;
 pub mod worker;

@@ -10,6 +10,7 @@ pub use mac::run;
 
 #[cfg(target_os = "macos")]
 mod mac {
+    use std::io::{self, Write};
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
     use std::path::Path;
@@ -125,6 +126,7 @@ mod mac {
 
         fn input(self, mut reader: UnixStream) {
             let mut held = None;
+            let mut point = self.point(0, 0);
             while let Ok(message) = WorkerToHelper::read_from(&mut reader) {
                 if !ipc::is_login_window_active() {
                     break;
@@ -142,7 +144,8 @@ mod mac {
                                 Some(2) => (27, 2),
                                 _ => (5, 0),
                             };
-                            CGEventCreateMouseEvent(ptr::null(), kind, self.point(x, y), button)
+                            point = self.point(x, y);
+                            CGEventCreateMouseEvent(ptr::null(), kind, point, button)
                         }
                         WorkerToHelper::MouseButton { button, down, x, y } => {
                             let kind = match (button, down) {
@@ -155,12 +158,8 @@ mod mac {
                                 _ => break,
                             };
                             held = down.then_some(button);
-                            CGEventCreateMouseEvent(
-                                ptr::null(),
-                                kind,
-                                self.point(x, y),
-                                button.into(),
-                            )
+                            point = self.point(x, y);
+                            CGEventCreateMouseEvent(ptr::null(), kind, point, button.into())
                         }
                         WorkerToHelper::MouseWheel { dx, dy } => CGEventCreateScrollWheelEvent2(
                             ptr::null(),
@@ -189,10 +188,25 @@ mod mac {
                     CFRelease(event);
                 }
             }
+            if let Some(button) = held {
+                let kind = match button {
+                    0 => 2,
+                    1 => 4,
+                    _ => 26,
+                };
+                // SAFETY: same retained event and NULL source as above.
+                unsafe {
+                    let event = CGEventCreateMouseEvent(ptr::null(), kind, point, button.into());
+                    if !event.is_null() {
+                        CGEventPost(0, event);
+                        CFRelease(event);
+                    }
+                }
+            }
             let _ = reader.shutdown(Shutdown::Both);
         }
 
-        fn frame(self, sample: CMSampleBuffer, seq: u64, mut writer: UnixStream) -> Result<()> {
+        fn frame(self, sample: CMSampleBuffer, seq: u64, writer: UnixStream) -> Result<()> {
             let Some(pixel) = sample.image_buffer() else {
                 return Ok(());
             };
@@ -225,7 +239,10 @@ mod mac {
                 bgra,
             };
             let result = if ipc::is_login_window_active() {
-                message.write_to(&mut writer)
+                message.write_to(&mut FrameWriter {
+                    writer,
+                    started: false,
+                })
             } else {
                 Err(anyhow::anyhow!("LoginWindow ended"))
             };
@@ -236,6 +253,15 @@ mod mac {
         }
 
         async fn capture(self, socket: UnixStream) -> Result<()> {
+            match self.capture_session(socket).await {
+                Err(e) if e.is::<io::Error>() => Ok(()),
+                result => result,
+            }
+        }
+
+        async fn capture_session(self, socket: UnixStream) -> Result<()> {
+            socket.set_write_timeout(Some(Duration::from_secs(1)))?;
+            let reader = socket.try_clone()?;
             let filter = self.filter()?;
             let config = SCStreamConfiguration::new()
                 .with_width(self.width.into())
@@ -267,10 +293,8 @@ mod mac {
                     SCStreamOutputType::Screen,
                 )
                 .context("cannot install SCK output")?;
-            socket.set_write_timeout(Some(Duration::from_secs(1)))?;
             stream.start_capture()?;
             let session = Session { socket, stream };
-            let reader = session.socket.try_clone()?;
             let mut input = tokio::task::spawn_blocking(move || self.input(reader));
             let mut interval = tokio::time::interval(Duration::from_millis(100));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -289,13 +313,46 @@ mod mac {
                     if let Err(e) =
                         tokio::task::spawn_blocking(move || self.frame(sample, seq, writer)).await?
                     {
-                        if e.is::<std::io::Error>() {
-                            return Ok(());
+                        if e.downcast_ref::<io::Error>().is_some_and(slow_write) {
+                            continue;
                         }
                         return Err(e);
                     }
                 }
             }
+        }
+    }
+
+    fn slow_write(e: &io::Error) -> bool {
+        matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
+    }
+
+    // A timeout before the first byte can drop a frame. Once its header
+    // starts, finish that record or the next header would become pixel data.
+    // The sample mailbox coalesces intervening frames and shutdown wakes us.
+    struct FrameWriter {
+        writer: UnixStream,
+        started: bool,
+    }
+    impl Write for FrameWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            loop {
+                match self.writer.write(buf) {
+                    Err(e) if self.started && slow_write(&e) => continue,
+                    Ok(n) => {
+                        self.started |= n > 0;
+                        return Ok(n);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.writer.flush()
         }
     }
 
@@ -312,14 +369,38 @@ mod mac {
 
     pub fn run(_path: &Path) -> Result<()> {
         ensure!(unsafe { libc::geteuid() } == 0, "helper requires root");
-        let (control, _, fds) =
-            broker_source::hello(Path::new(BROKER_SOCKET), PeerRole::LoginWindowHelper)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let (control, _, fds) = loop {
+            match broker_source::hello(Path::new(BROKER_SOCKET), PeerRole::LoginWindowHelper) {
+                Ok(hello) => break hello,
+                Err(e)
+                    if std::time::Instant::now() < deadline
+                        && matches!(
+                            e.downcast_ref::<io::Error>()
+                                .and_then(io::Error::raw_os_error),
+                            Some(libc::ENOENT | libc::ECONNREFUSED)
+                        ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(e) => return Err(e),
+            }
+        };
         ensure!(fds.is_empty(), "unexpected helper descriptors");
-        ensure!(
-            core_graphics::access::ScreenCaptureAccess.preflight()
-                && crate::input::accessibility_access(false),
-            "missing Screen Recording or Accessibility"
-        );
+        if !core_graphics::access::ScreenCaptureAccess.preflight()
+            || !crate::input::accessibility_access(false)
+        {
+            let message = "missing Screen Recording or Accessibility";
+            ipc::send_msg_with_fds(
+                &control,
+                &PeerToBroker::HelperError {
+                    code: "permissions".into(),
+                    message: message.into(),
+                },
+                &[],
+            )?;
+            anyhow::bail!(message);
+        }
         let screen = Screen::main()?;
         screen.filter()?;
         ipc::send_msg_with_fds(
@@ -349,15 +430,23 @@ mod mac {
             .block_on(async {
                 let mut term =
                     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+                let mut pending = None;
                 loop {
-                    let bridge = tokio::select! {
-                        _ = term.recv() => break,
-                        bridge = rx.recv() => bridge,
+                    let bridge = if let Some(next) = pending.take() {
+                        Some(next)
+                    } else {
+                        tokio::select! {
+                            _ = term.recv() => break,
+                            bridge = rx.recv() => bridge,
+                        }
                     };
                     let Some(bridge) = bridge else { break };
                     tokio::select! {
                         _ = term.recv() => break,
-                        _ = rx.recv() => break, // Revoke, EOF or overlapping grant
+                        next = rx.recv() => match next {
+                            Some(next) => pending = Some(next),
+                            None => break,
+                        },
                         result = screen.capture(bridge) => if let Err(e) = result {
                             let fault = PeerToBroker::HelperError {
                                 code: "capture".into(),

@@ -179,7 +179,8 @@ final class SettingsModel: ObservableObject {
 
     // MARK: - Network bind (loopback <-> all interfaces, port preserved)
 
-    var bindDisplay: String { string("BIND", default: "127.0.0.1:3390") }
+    var brokerManagesBind: Bool { PreloginMode.current != nil }
+    var bindDisplay: String { PreloginMode.current?.bind ?? string("BIND", default: "127.0.0.1:3390") }
 
     /// On for any address other than loopback: `[::]:3390` or a LAN address
     /// accepts connections from the network just as `0.0.0.0` does.
@@ -196,6 +197,7 @@ final class SettingsModel: ObservableObject {
     }
 
     func setAllowNetwork(_ on: Bool) {
+        guard !brokerManagesBind else { return }
         let port = bindDisplay.split(separator: ":").last.map(String.init) ?? "3390"
         setString("BIND", "\(on ? "0.0.0.0" : "127.0.0.1"):\(port)")
     }

@@ -283,10 +283,6 @@ fn check_cdhash(ours: &[u8], peer: &[u8]) -> Result<()> {
 pub fn verify_peer_matches_self(_fd: RawFd, _expected_euid: u32) -> Result<PeerIdentity> {
     bail!("peer verification requires macOS")
 }
-#[cfg(not(target_os = "macos"))]
-pub fn read_console_snapshot() -> Result<ConsoleSnapshot> {
-    bail!("console state requires macOS")
-}
 
 // Session UUIDs identify login sessions, not users. Never substitute
 // CGSSessionUniqueSessionUUID for the directory's GeneratedUID.
@@ -306,7 +302,7 @@ struct SessionInfoEntry {
 
 pub fn parse_session_info_entries(
     entries: &[serde_json::Value],
-    mut resolve: impl FnMut(u32, &str) -> Result<String>,
+    mut resolve: impl FnMut(u32, &str, Option<u32>) -> Result<String>,
 ) -> Result<ConsoleSnapshot> {
     let mut snapshot = ConsoleSnapshot::default();
     let mut name = None;
@@ -326,16 +322,71 @@ pub fn parse_session_info_entries(
     if let [s] = snapshot.on_console_sessions.as_mut_slice() {
         if s.login_done {
             if let (Some(uid), Some(user)) = (s.uid, name) {
-                s.uuid = Some(resolve(uid, &user)?);
+                s.uuid = Some(resolve(uid, &user, s.audit_session_id)?);
             }
         }
     }
     Ok(snapshot)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn format_uuid(bytes: [u8; 16]) -> String {
+    let hex = format!("{:032X}", u128::from_be_bytes(bytes));
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
 #[cfg(target_os = "macos")]
-pub fn read_console_snapshot() -> Result<ConsoleSnapshot> {
-    mac::read_console_snapshot()
+#[derive(Default)]
+pub(super) struct ConsoleReader {
+    #[cfg(test)]
+    pub fixture: Option<ConsoleSnapshot>,
+    cached: Option<(u32, String, Option<u32>, String)>,
+}
+
+#[cfg(target_os = "macos")]
+impl ConsoleReader {
+    pub fn read(&mut self) -> Result<ConsoleSnapshot> {
+        #[cfg(test)]
+        if let Some(snapshot) = &self.fixture {
+            return Ok(snapshot.clone());
+        }
+        self.resolve(&mac::session_info()?, mac::generated_uid)
+    }
+
+    fn resolve(
+        &mut self,
+        entries: &[serde_json::Value],
+        mut lookup: impl FnMut(u32) -> Result<String>,
+    ) -> Result<ConsoleSnapshot> {
+        let previous = self.cached.take();
+        parse_session_info_entries(entries, |uid, name, asid| {
+            let uuid = match &previous {
+                Some((id, user, session, uuid))
+                    if (*id, user.as_str(), *session) == (uid, name, asid) =>
+                {
+                    uuid.clone()
+                }
+                // A changed session with no resolvable identity is an
+                // unauthorized console, even when configd itself is healthy.
+                _ => match lookup(uid) {
+                    Ok(uuid) => uuid,
+                    Err(e) => {
+                        eprintln!("console identity unavailable: {e:#}");
+                        return Ok(String::new());
+                    }
+                },
+            };
+            self.cached = Some((uid, name.to_owned(), asid, uuid.clone()));
+            Ok(uuid)
+        })
+    }
 }
 
 /// Helper only. Check the calling WindowServer session independently
@@ -352,7 +403,7 @@ pub fn login_window_active() -> bool {
         let Ok(entries) = mac::session_info() else {
             return false;
         };
-        let snapshot = parse_session_info_entries(&entries, |_, _| bail!("Aqua session"));
+        let snapshot = parse_session_info_entries(&entries, |_, _, _| bail!("Aqua session"));
         snapshot.is_ok_and(
             |s| matches!(s.on_console_sessions.as_slice(), [session] if session.is_login_window()),
         )
@@ -540,24 +591,15 @@ mod mac {
         }
     }
 
-    fn generated_uid(uid: u32, user: &str) -> Result<String> {
-        ensure!(
-            !user.is_empty() && user != "." && user != ".." && !user.contains(['/', '\n', '\r']),
-            "invalid console short name"
-        );
-        let record = super::super::broker::directory_record(user)?;
-        let attrs = std::str::from_utf8(&record)?;
-        let get = |key: &str| {
-            attrs
-                .lines()
-                .find_map(|l| l.strip_prefix(key).map(str::trim))
-                .context("missing directory attribute")
-        };
-        ensure!(
-            get("UniqueID:")?.parse::<u32>()? == uid,
-            "console UID and directory record disagree"
-        );
-        Ok(get("GeneratedUID:")?.to_owned())
+    pub(super) fn generated_uid(uid: u32) -> Result<String> {
+        extern "C" {
+            fn mbr_uid_to_uuid(id: libc::uid_t, uu: *mut u8) -> libc::c_int;
+        }
+        let mut bytes = [0u8; 16];
+        // SAFETY: libSystem writes exactly one uuid_t into the supplied buffer.
+        let status = unsafe { mbr_uid_to_uuid(uid, bytes.as_mut_ptr()) };
+        ensure!(status == 0, "mbr_uid_to_uuid({uid}) failed: {status}");
+        Ok(super::format_uuid(bytes))
     }
 
     pub(super) fn session_info() -> Result<Vec<serde_json::Value>> {
@@ -612,11 +654,6 @@ mod mac {
         }
         Ok(values)
     }
-
-    /// Broker only. Helpers must not launch directory lookup processes.
-    pub fn read_console_snapshot() -> Result<ConsoleSnapshot> {
-        parse_session_info_entries(&session_info()?, generated_uid)
-    }
 }
 
 #[cfg(test)]
@@ -624,6 +661,26 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs::File;
+
+    #[test]
+    fn uuid_format_preserves_leading_zeroes_and_byte_order() {
+        assert_eq!(
+            format_uuid(0x00112233445566778899aabbccddeeff_u128.to_be_bytes()),
+            "00112233-4455-6677-8899-AABBCCDDEEFF"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn current_user_membership_uuid() {
+        let uuid = mac::generated_uid(unsafe { libc::getuid() }).unwrap();
+        assert_eq!(uuid.len(), 36);
+        assert_eq!(
+            uuid.split('-').map(str::len).collect::<Vec<_>>(),
+            [8, 4, 4, 4, 12]
+        );
+        assert!(uuid.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()));
+    }
 
     #[test]
     fn control_messages_round_trip() {
@@ -813,7 +870,7 @@ mod tests {
 
     #[test]
     fn macos_26_login_window_and_aqua() {
-        let lw = parse_session_info_entries(&[login_window()], |_, _| unreachable!()).unwrap();
+        let lw = parse_session_info_entries(&[login_window()], |_, _, _| unreachable!()).unwrap();
         assert_eq!(
             lw.on_console_sessions,
             [ConsoleSession {
@@ -823,7 +880,7 @@ mod tests {
                 audit_session_id: Some(100021)
             }]
         );
-        let desktop = parse_session_info_entries(&[aqua()], |uid, name| {
+        let desktop = parse_session_info_entries(&[aqua()], |uid, name, _| {
             assert_eq!((uid, name), (501, "alice"));
             Ok("directory-uuid".into())
         })
@@ -839,27 +896,58 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn membership_cache_tracks_only_the_current_console_tuple() {
+        let mut reader = ConsoleReader::default();
+        let mut entry = aqua();
+        for change in [
+            None,
+            Some(("kCGSSessionAuditIDKey", json!(123))),
+            Some(("kCGSSessionUserNameKey", json!("bob"))),
+            Some(("kCGSSessionUserIDKey", json!(502))),
+        ] {
+            if let Some((key, value)) = change {
+                entry[key] = value;
+            }
+            let entries = std::slice::from_ref(&entry);
+            let mut called = false;
+            let first = reader
+                .resolve(entries, |_| {
+                    called = true;
+                    Ok("uuid".into())
+                })
+                .unwrap();
+            assert!(called);
+            assert_eq!(first, reader.resolve(entries, |_| unreachable!()).unwrap());
+        }
+        reader
+            .resolve(&[login_window()], |_| unreachable!())
+            .unwrap();
+        assert!(reader.cached.is_none());
+    }
+
     #[test]
     fn switching_and_ambiguous_entries() {
-        let both =
-            parse_session_info_entries(&[aqua(), login_window()], |_, _| unreachable!()).unwrap();
+        let both = parse_session_info_entries(&[aqua(), login_window()], |_, _, _| unreachable!())
+            .unwrap();
         assert_eq!(both.on_console_sessions.len(), 2);
         let mut background = aqua();
         background["kCGSSessionOnConsoleKey"] = json!(false);
         let switched =
-            parse_session_info_entries(&[background, login_window()], |_, _| unreachable!())
+            parse_session_info_entries(&[background, login_window()], |_, _, _| unreachable!())
                 .unwrap();
         assert_eq!(switched.on_console_sessions.len(), 1);
         assert!(!switched.on_console_sessions[0].login_done);
         let alias = json!({"kCGSessionOnConsoleKey":true,"kCGSessionUserIDKey":0,"kCGSessionLoginDoneKey":false});
-        let single = parse_session_info_entries(&[alias], |_, _| unreachable!()).unwrap();
+        let single = parse_session_info_entries(&[alias], |_, _, _| unreachable!()).unwrap();
         assert_eq!(single.on_console_sessions[0].uid, Some(0));
         for bad in [
             json!({}),
             json!({"kCGSSessionOnConsoleKey":true}),
             json!({"kCGSSessionOnConsoleKey":"true"}),
         ] {
-            assert!(parse_session_info_entries(&[bad], |_, _| unreachable!()).is_err());
+            assert!(parse_session_info_entries(&[bad], |_, _, _| unreachable!()).is_err());
         }
     }
 
@@ -868,7 +956,7 @@ mod tests {
     #[ignore = "requires a live macOS user session and signed test executable"]
     fn live_mac_services() {
         use std::os::unix::net::UnixListener;
-        let snapshot = read_console_snapshot().unwrap();
+        let snapshot = ConsoleReader::default().read().unwrap();
         assert_eq!(snapshot.on_console_sessions.len(), 1);
         let s = &snapshot.on_console_sessions[0];
         assert!(!s.login_done || s.uuid.is_some());

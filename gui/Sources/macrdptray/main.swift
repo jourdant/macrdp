@@ -820,6 +820,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// was edited after launch. Defer on an inconclusive process inspection.
     func hasActiveDesktop(pid: Int) -> Bool {
         let result = run("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-iTCP", "-Fn"])
+        if PreloginMode.current != nil {
+            return PreloginMode.hasActiveDesktop(exitCode: result.code, listing: result.stdout)
+        }
         return result.code != 0 || Self.hasInboundConnection(result.stdout)
     }
 

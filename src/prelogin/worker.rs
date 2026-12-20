@@ -15,7 +15,7 @@ use ironrdp_server::{
     MouseButton, MouseEvent, PixelFormat, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates,
     RdpServerInputHandler, ServerResult,
 };
-use tokio::sync::mpsc;
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use super::bridge::{HelperToWorker, WorkerToHelper};
@@ -98,12 +98,9 @@ pub(super) async fn serve(
     size: DesktopSize,
 ) -> Result<()> {
     let bridge = source.take_bridge()?;
-    let (frames, rx) = mpsc::channel(1);
+    let (frames, rx) = watch::channel(bytes::Bytes::new());
     let input = Arc::new(Mutex::new(None));
-    let display = PreloginDisplayHandler {
-        size,
-        rx: Arc::new(tokio::sync::Mutex::new(rx)),
-    };
+    let display = PreloginDisplayHandler { size, rx };
     let mut server = RdpServer::builder()
         .with_addr(([127, 0, 0, 1], 0))
         .with_hybrid(tls.acceptor, tls.spki_der)
@@ -157,16 +154,8 @@ pub(super) async fn serve(
                     if (width, height) != (size.width, size.height) {
                         break;
                     }
-                    let update = BitmapUpdate {
-                        x: 0,
-                        y: 0,
-                        width: width.try_into().unwrap(),
-                        height: height.try_into().unwrap(),
-                        format: PixelFormat::BgrA32,
-                        stride: (usize::from(width) * 4).try_into().unwrap(),
-                        data: bgra.into(),
-                    };
-                    if frames.blocking_send(DisplayUpdate::Bitmap(update)).is_err() {
+                    // Replace any unread frame instead of blocking the bridge.
+                    if frames.send(bgra.into()).is_err() {
                         break;
                     }
                 }
@@ -190,7 +179,7 @@ pub(super) async fn serve(
 #[derive(Clone)]
 struct PreloginDisplayHandler {
     size: DesktopSize,
-    rx: Arc<tokio::sync::Mutex<mpsc::Receiver<DisplayUpdate>>>,
+    rx: watch::Receiver<bytes::Bytes>,
 }
 #[async_trait::async_trait]
 impl RdpServerDisplay for PreloginDisplayHandler {
@@ -204,13 +193,49 @@ impl RdpServerDisplay for PreloginDisplayHandler {
         &mut self,
         _: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        Ok(Box::new(self.clone()))
+        Ok(Box::new(FrameUpdates {
+            display: self.clone(),
+            strips: Vec::new().into_iter(),
+        }))
     }
 }
+
+struct FrameUpdates {
+    display: PreloginDisplayHandler,
+    strips: std::vec::IntoIter<BitmapUpdate>,
+}
+
 #[async_trait::async_trait]
-impl RdpServerDisplayUpdates for PreloginDisplayHandler {
+impl RdpServerDisplayUpdates for FrameUpdates {
     async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
-        Ok(self.rx.lock().await.recv().await)
+        if self.strips.len() == 0 {
+            let rx = &mut self.display.rx;
+            if rx.changed().await.is_err() {
+                return Ok(None);
+            }
+            // Finish all strips of this frame before switching to the latest.
+            // Release the watch borrow before encoding or waiting on the link.
+            let data = rx.borrow_and_update().clone();
+            let DesktopSize { width, height } = self.display.size;
+            let stride = usize::from(width) * 4;
+            self.strips = crate::capture::split_strips(0, 0, width, height)
+                .into_iter()
+                .map(|(x, y, w, h)| {
+                    let start = usize::from(y) * stride;
+                    BitmapUpdate {
+                        x,
+                        y,
+                        width: w.try_into().unwrap(),
+                        height: h.try_into().unwrap(),
+                        format: PixelFormat::BgrA32,
+                        stride: stride.try_into().unwrap(),
+                        data: data.slice(start..start + usize::from(h) * stride),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into_iter();
+        }
+        Ok(self.strips.next().map(DisplayUpdate::Bitmap))
     }
 }
 
@@ -294,5 +319,37 @@ impl RdpServerInputHandler for PreloginInputHandler {
             }
             _ => return,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn slow_display_finishes_strips_then_skips_to_newest_frame() {
+        let size = DesktopSize {
+            width: 1280,
+            height: 800,
+        };
+        let frame = |value| bytes::Bytes::from(vec![value; 1280 * 800 * 4]);
+        let (tx, rx) = watch::channel(bytes::Bytes::new());
+        let mut updates = FrameUpdates {
+            display: PreloginDisplayHandler { size, rx },
+            strips: Vec::new().into_iter(),
+        };
+        tx.send(frame(1)).unwrap();
+        for (y, h, value) in [(0, 720, 1), (720, 80, 1), (0, 720, 3), (720, 80, 3)] {
+            let Some(DisplayUpdate::Bitmap(rect)) = updates.next_update().await.unwrap() else {
+                panic!("expected bitmap")
+            };
+            assert_eq!((rect.y, rect.height.get()), (y, h));
+            assert_eq!(rect.data.len(), 1280 * usize::from(h) * 4);
+            assert_eq!(rect.data[0], value);
+            if y == 0 && value == 1 {
+                tx.send(frame(2)).unwrap();
+                tx.send(frame(3)).unwrap();
+            }
+        }
     }
 }

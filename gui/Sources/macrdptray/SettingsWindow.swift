@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 // The tabbed Settings window opened by "Show macrdp…". A SwiftUI TabView hosted
@@ -273,12 +274,13 @@ private struct ConnectionTab: View {
                         }
                         model.setAllowNetwork(on)
                     }))
+                    .disabled(model.brokerManagesBind)
                 HStack {
                     Text(L("Listening on"))
                     Spacer()
                     Text(model.bindDisplay).foregroundColor(.secondary)
                 }
-                Text(L("Off = loopback only (127.0.0.1), reachable from this Mac only."))
+                Text(model.brokerManagesBind ? L("Listening address managed by prelogin.conf") : L("Off = loopback only (127.0.0.1), reachable from this Mac only."))
                     .font(.caption).foregroundColor(.secondary)
                 Toggle(L("Report connection quality to the client"),
                        isOn: model.boolBinding("NETWORK_AUTODETECT", default: true))

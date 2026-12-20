@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -57,7 +57,7 @@ impl Drop for Child {
     }
 }
 
-/// All broker children, including caffeinate and directory lookup, go
+/// All broker children, including caffeinate, go
 /// through the same closed-by-default descriptor and environment policy.
 fn spawn(argv: &[&OsStr], stdout: Option<RawFd>, extra: &[RawFd]) -> Result<Child> {
     fn check(code: i32) -> io::Result<()> {
@@ -140,31 +140,6 @@ fn spawn(argv: &[&OsStr], stdout: Option<RawFd>, extra: &[RawFd]) -> Result<Chil
     }
 }
 
-pub(super) fn directory_record(user: &str) -> Result<Vec<u8>> {
-    let (reader, writer) = UnixStream::pair()?;
-    reader.set_read_timeout(Some(Duration::from_millis(500)))?;
-    let mut child = spawn(
-        &[
-            "/usr/bin/dscl".as_ref(),
-            ".".as_ref(),
-            "-read".as_ref(),
-            format!("/Users/{user}").as_ref(),
-            "UniqueID".as_ref(),
-            "GeneratedUID".as_ref(),
-        ],
-        Some(writer.as_raw_fd()),
-        &[],
-    )?;
-    drop(writer);
-    let mut bytes = Vec::new();
-    reader.take(4096).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() < 4096 && child.wait(0)? == Some(0),
-        "local OpenDirectory user lookup failed"
-    );
-    Ok(bytes)
-}
-
 fn tls_files(cfg: &PreloginConfig) -> Result<[File; 2]> {
     fn open(path: &Path, key: bool) -> Result<File> {
         config::verify_root_owned_file(path)?;
@@ -205,10 +180,10 @@ fn listen(uid: u32) -> Result<(UnixListener, SocketGuard)> {
         ensure!(m.file_type().is_socket(), "unexpected broker socket path");
         fs::remove_file(BROKER_SOCKET)?;
     }
-    unsafe {
-        libc::umask(0o177);
-    }
-    let listener = UnixListener::bind(BROKER_SOCKET)?;
+    let previous = unsafe { libc::umask(0o177) };
+    let bound = UnixListener::bind(BROKER_SOCKET);
+    unsafe { libc::umask(previous) };
+    let listener = bound?;
     let guard = SocketGuard;
     std::os::unix::fs::chown(BROKER_SOCKET, Some(uid), Some(0))?;
     fs::set_permissions(BROKER_SOCKET, fs::Permissions::from_mode(0o600))?;
@@ -234,6 +209,15 @@ fn authenticate(socket: UnixStream, uid: u32, tx: mpsc::Sender<Event>) -> Result
         PeerRole::AquaAgent
     };
     let peer = ipc::verify_peer_matches_self(fd, if euid == 0 { 0 } else { uid })?;
+    receive_hello(socket, role, peer.pid, tx)
+}
+
+fn receive_hello(
+    socket: UnixStream,
+    role: PeerRole,
+    pid: libc::pid_t,
+    tx: mpsc::Sender<Event>,
+) -> Result<()> {
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
     let (
         PeerToBroker::Hello {
@@ -247,11 +231,11 @@ fn authenticate(socket: UnixStream, uid: u32, tx: mpsc::Sender<Event>) -> Result
         bail!("expected Hello")
     };
     ensure!(
-        claimed == role && version == PROTOCOL_VERSION && peer.pid > 0,
+        claimed == role && version == PROTOCOL_VERSION && pid > 0,
         "invalid peer registration"
     );
     socket.set_read_timeout(None)?;
-    let _ = tx.blocking_send(Event::Hello(socket, role, peer.pid as u32));
+    let _ = tx.blocking_send(Event::Hello(socket, role, pid as u32));
     Ok(())
 }
 
@@ -348,6 +332,8 @@ struct Broker<'a> {
     cfg: PreloginConfig,
     path: &'a Path,
     core: BrokerCore,
+    console: ipc::ConsoleReader,
+    read_errors: u8,
     peer: Option<Peer>,
     next_token: u64,
     connections: BTreeMap<u64, Connection>,
@@ -416,7 +402,25 @@ impl Broker<'_> {
     }
 
     fn refresh(&mut self) {
-        let snapshot = ipc::read_console_snapshot().unwrap_or_default();
+        let result = self.console.read();
+        self.apply_snapshot(result);
+    }
+
+    fn apply_snapshot(&mut self, result: Result<super::state::ConsoleSnapshot>) {
+        let snapshot = match result {
+            Ok(snapshot) => {
+                self.read_errors = 0;
+                snapshot
+            }
+            Err(e) => {
+                self.read_errors = self.read_errors.saturating_add(1);
+                eprintln!("console snapshot failure #{}: {e:#}", self.read_errors);
+                if self.read_errors <= 3 {
+                    return;
+                }
+                Default::default()
+            }
+        };
         let actions = self.core.console_changed(snapshot, Instant::now());
         self.actions(actions);
     }
@@ -428,6 +432,10 @@ impl Broker<'_> {
 
     fn register(&mut self, socket: UnixStream, role: PeerRole, pid: u32) -> Result<()> {
         self.refresh();
+        ensure!(
+            self.read_errors == 0,
+            "console unavailable for registration"
+        );
         ensure!(self.peer.is_none(), "peer already registered");
         let channel = self.channel(socket)?;
         let generation = self.core.generation();
@@ -448,7 +456,7 @@ impl Broker<'_> {
                 return Err(e);
             }
         } else {
-            ensure!(ipc::login_window_active(), "not at LoginWindow");
+            ensure!(self.core.at_login_window(), "not at LoginWindow");
             channel.send(welcome, &[])?;
         }
         self.peer = Some(Peer {
@@ -500,6 +508,7 @@ impl Broker<'_> {
     }
 
     fn accept(&mut self, tcp: TcpStream) -> Result<()> {
+        super::set_keepalive(&tcp)?;
         let peer = tcp.peer_addr()?;
         let Ok(ticket) = self.core.admit(peer, Instant::now()) else {
             return Ok(());
@@ -602,6 +611,7 @@ impl Broker<'_> {
                 }
                 PeerToBroker::HelperReady { width, height } => {
                     self.refresh();
+                    ensure!(self.read_errors == 0, "console unavailable for helper");
                     let Some(p) = self.peer.as_mut().filter(|p| {
                         p.channel.token == token
                             && p.role == PeerRole::LoginWindowHelper
@@ -623,10 +633,11 @@ impl Broker<'_> {
                     p.size = Some((width, height));
                     self.actions(actions);
                 }
-                PeerToBroker::HelperError { .. } => {
+                PeerToBroker::HelperError { code, message } => {
                     if let Some(p) = self.peer.as_ref().filter(|p| {
                         p.channel.token == token && p.role == PeerRole::LoginWindowHelper
                     }) {
+                        eprintln!("LoginWindow helper {code:?}: {message:?}");
                         let actions = self.core.helper_error(p.generation, now);
                         self.actions(actions);
                         self.peer = None;
@@ -696,24 +707,41 @@ pub fn run(path: &Path) -> Result<()> {
 }
 
 async fn serve(path: &Path, cfg: PreloginConfig) -> Result<()> {
-    let mut term = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut hup = signal(SignalKind::hangup())?;
     let tcp = TcpListener::bind(cfg.bind).await?;
     let (listener, _guard) = listen(cfg.authorized_uid)?;
-    let (tx, mut rx) = mpsc::channel(32);
-    let mut broker = Broker {
+    watch_console()?;
+    let (broker, rx) = new_broker(path, cfg);
+    serve_loop(broker, rx, tcp, listener, authenticate).await
+}
+
+fn new_broker(path: &Path, cfg: PreloginConfig) -> (Broker<'_>, mpsc::Receiver<Event>) {
+    let (tx, rx) = mpsc::channel(32);
+    let broker = Broker {
         core: BrokerCore::new(&cfg),
         cfg,
         path,
         peer: None,
+        console: Default::default(),
+        read_errors: 0,
         next_token: 0,
         connections: BTreeMap::new(),
         awake: None,
         tx,
     };
+    (broker, rx)
+}
+
+async fn serve_loop(
+    mut broker: Broker<'_>,
+    mut rx: mpsc::Receiver<Event>,
+    tcp: TcpListener,
+    listener: UnixListener,
+    authenticate: fn(UnixStream, u32, mpsc::Sender<Event>) -> Result<()>,
+) -> Result<()> {
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hup = signal(SignalKind::hangup())?;
     let permits = Arc::new(Semaphore::new(4));
-    watch_console()?;
     let mut backstop = tokio::time::interval(Duration::from_secs(1));
     let mut deadlines = tokio::time::interval(Duration::from_millis(50));
     loop {
@@ -731,22 +759,30 @@ async fn serve(path: &Path, cfg: PreloginConfig) -> Result<()> {
                 }
             }
             accepted = listener.accept() => {
-                let (socket, _) = accepted?;
+                let socket = match accepted {
+                    Ok((socket,_)) => socket,
+                    Err(e) => { accept_error(e).await; continue; }
+                };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {continue};
-                let socket = socket.into_std()?;
-                socket.set_nonblocking(false)?;
                 let tx = broker.tx.clone();
                 let uid = broker.cfg.authorized_uid;
-                std::thread::Builder::new().name("peer-auth".into()).spawn(move || {
-                    let _permit = permit;
-                    if let Err(e) = authenticate(socket, uid, tx) {
-                        eprintln!("refused broker peer: {e:#}");
-                    }
-                })?;
+                let setup = socket.into_std().and_then(|socket| {
+                    socket.set_nonblocking(false)?;
+                    std::thread::Builder::new().name("peer-auth".into()).spawn(move || {
+                        let _permit = permit;
+                        if let Err(e) = authenticate(socket, uid, tx) {
+                            eprintln!("refused broker peer: {e:#}");
+                        }
+                    })
+                });
+                if let Err(e) = setup { eprintln!("broker peer setup: {e}"); }
             }
             accepted = tcp.accept() => {
-                let (stream, _) = accepted?;
-                if let Err(e) = broker.accept(stream.into_std()?) {
+                let stream = match accepted {
+                    Ok((stream,_)) => stream,
+                    Err(e) => { accept_error(e).await; continue; }
+                };
+                if let Err(e) = stream.into_std().map_err(anyhow::Error::from).and_then(|tcp| broker.accept(tcp)) {
                     eprintln!("broker admission: {e:#}");
                 }
             }
@@ -754,6 +790,13 @@ async fn serve(path: &Path, cfg: PreloginConfig) -> Result<()> {
     }
     broker.revoke(broker.core.generation(), "broker stopped".into());
     Ok(())
+}
+
+async fn accept_error(e: io::Error) {
+    eprintln!("broker accept: {e}");
+    if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 static CONSOLE: Notify = Notify::const_new();
@@ -825,11 +868,126 @@ fn watch_console() -> Result<()> {
     Ok(())
 }
 
+// Drive the production select loop with a simulated LoginWindow and a retained
+// TCP connection. Only the privileged peer identity check is substituted.
+#[cfg(test)]
+pub(super) async fn exercise_reload(
+    listener: UnixListener,
+    path: &Path,
+    tcp: TcpListener,
+    client: tokio::net::TcpStream,
+) -> Result<()> {
+    use super::state::{ConsoleSession, ConsoleSnapshot};
+    use tokio::io::AsyncReadExt;
+    let mut cfg = PreloginConfig::parse(config::CONFIG)?;
+    cfg.prelogin_cred_file = path.with_file_name("missing.cred");
+    let (mut broker, rx) = new_broker(path, cfg);
+    broker.console.fixture = Some(ConsoleSnapshot {
+        on_console_sessions: vec![ConsoleSession {
+            uid: Some(88),
+            uuid: None,
+            login_done: false,
+            audit_session_id: Some(1),
+        }],
+    });
+    broker.refresh();
+    broker
+        .core
+        .register(broker.core.generation(), PeerRole::LoginWindowHelper, 42)
+        .unwrap();
+    let (stream, addr) = tcp.accept().await?;
+    let ticket = broker.core.admit(addr, Instant::now()).unwrap();
+    broker.connections.insert(
+        ticket.conn_id,
+        Connection {
+            ticket,
+            token: 10,
+            tcp: stream.into_std()?,
+            worker: None,
+            bridge: None,
+        },
+    );
+    let drive = serve_loop(broker, rx, tcp, listener, |socket, _, tx| {
+        receive_hello(socket, PeerRole::LoginWindowHelper, 42, tx)
+    });
+    let check = async {
+        let mut client = client;
+        let control = UnixStream::connect(path)?;
+        control.set_read_timeout(Some(Duration::from_secs(3)))?;
+        ipc::send_msg_with_fds(
+            &control,
+            &PeerToBroker::Hello {
+                role: PeerRole::LoginWindowHelper,
+                version: PROTOCOL_VERSION,
+                manager_name: None,
+            },
+            &[],
+        )?;
+        let control = tokio::task::spawn_blocking(move || {
+            let (msg, _) = ipc::recv_msg_with_fds::<BrokerToPeer>(&control)?;
+            ensure!(
+                matches!(msg, BrokerToPeer::Welcome { .. }),
+                "missing Welcome"
+            );
+            anyhow::Ok(control)
+        })
+        .await??;
+        assert_eq!(
+            client.try_read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // Welcome proves that the signal handler was installed by serve_loop.
+        assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
+        assert_eq!(client.read(&mut [0]).await?, 0);
+        drop(control);
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        r = drive => { r?; bail!("broker stopped during reload") }
+        r = check => r,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::prelogin::state::{ConsoleSession, ConsoleSnapshot, VerdictOutcome};
-    use std::io::Write;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn snapshot_errors_have_a_bounded_grace_and_success_resets_it() -> Result<()> {
+        let (mut broker, _rx) =
+            new_broker(Path::new("unused"), PreloginConfig::parse(config::CONFIG)?);
+        let snapshot = ConsoleSnapshot {
+            on_console_sessions: vec![ConsoleSession {
+                uid: Some(501),
+                uuid: Some(broker.cfg.authorized_uuid.clone()),
+                login_done: true,
+                audit_session_id: Some(1),
+            }],
+        };
+        broker.apply_snapshot(Ok(snapshot.clone()));
+        broker
+            .core
+            .register(broker.core.generation(), PeerRole::AquaAgent, 1)
+            .unwrap();
+        for _ in 0..2 {
+            broker.apply_snapshot(Ok(snapshot.clone()));
+            for _ in 0..3 {
+                broker.apply_snapshot(Err(anyhow::anyhow!("configd")));
+                assert!(matches!(
+                    broker.core.state(),
+                    State::AuthorizedConsole { .. }
+                ));
+            }
+        }
+        broker.apply_snapshot(Err(anyhow::anyhow!("configd")));
+        assert!(matches!(broker.core.state(), State::Closed { .. }));
+        broker.apply_snapshot(Ok(snapshot));
+        broker.apply_snapshot(Ok(ConsoleSnapshot::default()));
+        assert!(matches!(broker.core.state(), State::Closed { .. }));
+        Ok(())
+    }
 
     #[test]
     fn spawn_inherits_only_explicit_descriptors_and_environment() -> Result<()> {
@@ -897,6 +1055,8 @@ mod tests {
             cfg,
             core,
             path: Path::new("unused"),
+            console: Default::default(),
+            read_errors: 0,
             next_token: 2,
             awake: None,
             tx,

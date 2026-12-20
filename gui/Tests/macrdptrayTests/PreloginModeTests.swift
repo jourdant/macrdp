@@ -14,7 +14,14 @@ final class PreloginModeTests: XCTestCase {
             "/Library/Application Support/macrdp/run/broker.sock",
         ])
         XCTAssertEqual(PreloginMode(text: "AUTHORIZED_UID=501\nBROKER_SOCKET=/a b/c", uid: 501)?.socket,
-                       "/a b/c")
+                       "/Library/Application Support/macrdp/run/broker.sock")
+    }
+
+    func testBrokerDesktopDoesNotNeedAListener() {
+        XCTAssertFalse(PreloginMode.hasActiveDesktop(exitCode: 1, listing: ""))
+        XCTAssertFalse(PreloginMode.hasActiveDesktop(exitCode: 0, listing: "p10\nn*:3390"))
+        XCTAssertTrue(PreloginMode.hasActiveDesktop(exitCode: 0, listing: "p10\nn127.0.0.1:3390->127.0.0.1:54545"))
+        XCTAssertTrue(PreloginMode.hasActiveDesktop(exitCode: 2, listing: ""))
     }
 
     func testOrdinaryLaunchArguments() {

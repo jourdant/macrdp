@@ -4051,6 +4051,36 @@ async fn async_main(args: Args) -> Result<()> {
     if reported.is_some() {
         info!(user = %username, "a valid password is available now — starting");
     }
+    // Wait in this process after the single credential check, before starting
+    // display and helper resources. A refused registration during fast user
+    // switching must not turn into repeated launchd restarts and PAM checks.
+    let broker_connection = if let Some(path) = &args.broker_socket {
+        let mut delay = std::time::Duration::from_millis(250);
+        let (source, tls, reserved) = loop {
+            let path = path.clone();
+            match tokio::task::spawn_blocking(move || {
+                prelogin::broker_source::BrokerSource::connect_aqua(&path)
+            })
+            .await?
+            {
+                Ok(connection) => break connection,
+                Err(e) => {
+                    if delay.as_secs() < 5 {
+                        warn!("waiting for pre-login broker: {e:#}");
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(std::time::Duration::from_secs(5));
+                }
+            }
+        };
+        anyhow::ensure!(
+            !username.eq_ignore_ascii_case(&reserved),
+            "desktop username is reserved for pre-login"
+        );
+        Some((source, tls))
+    } else {
+        None
+    };
     // Arc'd so the reconnect-time auto-unlock watcher (below) can reuse this
     // exact validated credential without a second Keychain read — works
     // identically regardless of which branch above produced it.
@@ -4379,12 +4409,7 @@ async fn async_main(args: Args) -> Result<()> {
             "--cert and --key must be supplied together (or neither, for the self-signed default)"
         ));
     }
-    let (mut broker_source, material) = if let Some(path) = &args.broker_socket {
-        let (source, tls, reserved) = prelogin::broker_source::BrokerSource::connect_aqua(path)?;
-        anyhow::ensure!(
-            !username.eq_ignore_ascii_case(&reserved),
-            "desktop username is reserved for pre-login"
-        );
+    let (mut broker_source, material) = if let Some((source, tls)) = broker_connection {
         (Some(source), tls)
     } else {
         (
@@ -4981,13 +5006,7 @@ async fn async_main(args: Args) -> Result<()> {
         // macrdp is a single console session: a new authenticated client takes it
         // over. Without this the default (Queue) leaves the second client hanging
         // in the listen backlog until the first disconnects.
-        .with_connection_policy(if broker_source.is_some() {
-            // The broker enforces exclusivity. Queue keeps callbacks tied to
-            // the single serving ticket, including failed handshakes.
-            ironrdp_server::ConnectionPolicy::Queue
-        } else {
-            ironrdp_server::ConnectionPolicy::Preempt
-        })
+        .with_connection_policy(ironrdp_server::ConnectionPolicy::Preempt)
         .with_max_static_channel_message_size(MAX_STATIC_CHANNEL_MESSAGE)
         .with_max_dynamic_channel_message_size(MAX_DYNAMIC_CHANNEL_MESSAGE)
         .build();

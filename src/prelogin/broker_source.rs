@@ -1,6 +1,7 @@
 //! Authenticated control channel shared by the desktop and one-shot worker.
 //! recvmsg is blocking and framing isn't cancel-safe. Only the reader thread
 //! touches it. IronRDP may freely cancel accept() between complete messages.
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -8,7 +9,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use ironrdp_server::{
@@ -53,20 +54,22 @@ pub(super) fn pem(fd: OwnedFd) -> Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
-struct Active {
+struct Candidate {
     id: u64,
-    peer: SocketAddr,
+    admitted: Instant,
     authenticated: bool,
 }
 
 struct Channel {
     control: UnixStream,
     worker: bool,
-    active: Mutex<Option<Active>>,
+    candidates: Mutex<HashMap<SocketAddr, Candidate>>,
+    write: Mutex<()>,
 }
 
 impl Channel {
     fn report(&self, message: PeerToBroker) {
+        let _guard = self.write.lock().unwrap();
         if ipc::send_msg_with_fds(&self.control, &message, &[]).is_err() {
             let _ = self.control.shutdown(Shutdown::Both);
         }
@@ -101,12 +104,13 @@ impl BrokerSource {
         Self::start(control_fd.into(), true)
     }
 
-    fn start(control: UnixStream, worker: bool) -> Result<Self> {
+    pub(super) fn start(control: UnixStream, worker: bool) -> Result<Self> {
         control.set_write_timeout(Some(Duration::from_secs(2)))?;
         let channel = Arc::new(Channel {
             control,
             worker,
-            active: Mutex::new(None),
+            candidates: Mutex::new(HashMap::new()),
+            write: Mutex::new(()),
         });
         let reader = channel.clone();
         let (tx, incoming) = mpsc::channel(4);
@@ -122,20 +126,29 @@ impl BrokerSource {
                     match msg {
                         BrokerToPeer::AcceptConn { conn_id, peer } => {
                             let tcp = TcpStream::from(fds.remove(0));
-                            if tcp.peer_addr().ok() != Some(peer)
-                                || tx.try_send((conn_id, peer, tcp)).is_err()
-                            {
-                                break;
-                            }
+                            let problem = match tcp.peer_addr() {
+                                Err(e) => e.to_string(),
+                                Ok(addr) if addr != peer => "peer address mismatch".into(),
+                                Ok(_) => match tx.try_send((conn_id, peer, tcp)) {
+                                    Ok(()) => continue,
+                                    Err(e) => e.to_string(),
+                                },
+                            };
+                            eprintln!("discarding broker connection {conn_id}: {problem}");
+                            reader.report(PeerToBroker::SessionClosed {
+                                conn_id,
+                                errored: false,
+                            });
+                            continue;
                         }
                         BrokerToPeer::AttachBridge { conn_id } => {
                             let Some(sender) = grant.take() else { break };
                             if !reader
-                                .active
+                                .candidates
                                 .lock()
                                 .unwrap()
-                                .as_ref()
-                                .is_some_and(|a| a.id == conn_id && a.authenticated)
+                                .values()
+                                .any(|a| a.id == conn_id && a.authenticated)
                                 || sender.send(fds.remove(0).into()).is_err()
                             {
                                 break;
@@ -180,24 +193,43 @@ impl ConnectionSource for BrokerSource {
     type Stream = tokio::net::TcpStream;
     async fn accept(&mut self) -> io::Result<Option<IncomingConnection<Self::Stream>>> {
         while let Some((id, peer, socket)) = self.incoming.recv().await {
-            let mut active = self.channel.active.lock().unwrap();
-            if active.is_some() {
-                // Reject policy polls accept even during the first handshake.
+            let mut candidates = self.channel.candidates.lock().unwrap();
+            // IronRDP can discard a preemption probe without on_disconnected.
+            // Retire abandoned probes once the broker's deadline has elapsed.
+            candidates
+                .retain(|_, c| c.authenticated || c.admitted.elapsed() < super::state::PREAUTH);
+            if (self.channel.worker && !candidates.is_empty()) || candidates.contains_key(&peer) {
                 self.channel.report(PeerToBroker::SessionClosed {
                     conn_id: id,
                     errored: false,
                 });
                 continue;
             }
-            socket.set_nonblocking(true)?;
-            socket.set_nodelay(true)?;
-            let local = socket.local_addr()?;
-            let tcp = tokio::net::TcpStream::from_std(socket)?;
-            *active = Some(Active {
-                id,
+            let setup = || -> io::Result<_> {
+                socket.set_nonblocking(true)?;
+                socket.set_nodelay(true)?;
+                let local = socket.local_addr()?;
+                Ok((tokio::net::TcpStream::from_std(socket)?, local))
+            };
+            let (tcp, local) = match setup() {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("discarding broker connection {id}: {e}");
+                    self.channel.report(PeerToBroker::SessionClosed {
+                        conn_id: id,
+                        errored: false,
+                    });
+                    continue;
+                }
+            };
+            candidates.insert(
                 peer,
-                authenticated: false,
-            });
+                Candidate {
+                    id,
+                    admitted: Instant::now(),
+                    authenticated: false,
+                },
+            );
             return Ok(Some(
                 IncomingConnection::new(tcp, TransportTls::Managed, Some(peer))
                     .with_local_addr(local),
@@ -215,13 +247,13 @@ impl ConnectionHandler for BrokerVerdictHook {
         success: bool,
         _reason: Option<&str>,
     ) {
-        // The pinned server passes None under Reject/Queue. Both have
-        // exactly one serving connection, never a preempting candidate.
-        let mut current = self.0.active.lock().unwrap();
-        let Some(a) = current.as_mut() else { return };
-        if peer.is_some_and(|p| p != a.peer) {
-            return;
-        }
+        let mut candidates = self.0.candidates.lock().unwrap();
+        let a = match peer {
+            Some(addr) => candidates.get_mut(&addr),
+            None if self.0.worker && candidates.len() == 1 => candidates.values_mut().next(),
+            None => None,
+        };
+        let Some(a) = a else { return };
         a.authenticated = success;
         self.0.report(PeerToBroker::AuthVerdict {
             conn_id: a.id,
@@ -239,7 +271,7 @@ impl ConnectionHandler for BrokerVerdictHook {
         _: Duration,
         error: Option<&ServerError>,
     ) -> PostConnectionAction {
-        if let Some(a) = self.0.active.lock().unwrap().take_if(|a| a.peer == peer) {
+        if let Some(a) = self.0.candidates.lock().unwrap().remove(&peer) {
             self.0.report(PeerToBroker::SessionClosed {
                 conn_id: a.id,
                 errored: error.is_some(),

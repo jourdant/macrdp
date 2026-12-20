@@ -1,7 +1,7 @@
 //! Pure broker policy. The caller serializes events, supplies monotonic time,
 //! and executes all returned actions before processing the next event.
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use crate::auth_guard::{AuthGuardCore, Decision, Outcome};
 
 const MAX_PENDING: usize = 4;
 const PER_IP: usize = 2;
-const PREAUTH: Duration = Duration::from_secs(15);
+pub(super) const PREAUTH: Duration = Duration::from_secs(15);
 const HANDOVER: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,7 +113,6 @@ pub enum AuthBucket {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reject {
     Unavailable,
-    Busy,
     Capacity,
     Guard(Decision),
 }
@@ -142,6 +141,7 @@ pub struct BrokerCore {
     authorized_uuid: String,
     prelogin: AuthGuardCore,
     desktop: AuthGuardCore,
+    recent_handover: Option<(IpAddr, Instant, u8)>,
     next_id: u64,
     connections: BTreeMap<u64, Connection>,
 }
@@ -167,6 +167,7 @@ impl BrokerCore {
             authorized_uuid: cfg.authorized_uuid.clone(),
             prelogin: guard(cfg.guard),
             desktop: guard(cfg.guard),
+            recent_handover: None,
             next_id: 1,
             connections: BTreeMap::new(),
         }
@@ -196,6 +197,24 @@ impl BrokerCore {
     }
 
     fn revoke(&mut self, reason: RevokeReason, now: Instant) -> Vec<BrokerAction> {
+        if reason == RevokeReason::ConsoleChanged {
+            self.recent_handover = self
+                .connections
+                .values()
+                .find(|c| {
+                    c.bucket == AuthBucket::Prelogin
+                        && c.deadline.is_none()
+                        && self.console.as_ref().is_some_and(|s| s.login_done)
+                })
+                .map(|c| (c.peer.ip().to_canonical(), now, 3));
+        } else if matches!(
+            reason,
+            RevokeReason::Closed(
+                CloseReason::AmbiguousConsole | CloseReason::UnauthorizedConsoleUser
+            )
+        ) {
+            self.recent_handover = None;
+        }
         self.generation += 1;
         let generation = self.generation;
         let mut actions = Vec::new();
@@ -221,7 +240,7 @@ impl BrokerCore {
         actions
     }
 
-    /// Pass an empty snapshot on read failure. A repeated poll must neither
+    /// Pass an empty snapshot after repeated read failures. A poll must neither
     /// extend a transition deadline nor resurrect a revoked registration.
     pub fn console_changed(
         &mut self,
@@ -305,8 +324,14 @@ impl BrokerCore {
         }
     }
 
+    pub(super) fn at_login_window(&self) -> bool {
+        self.console
+            .as_ref()
+            .is_some_and(ConsoleSession::is_login_window)
+    }
+
     pub fn helper_error(&mut self, generation: u64, now: Instant) -> Vec<BrokerAction> {
-        if generation == self.generation && matches!(self.state, State::LoginWindow { .. }) {
+        if generation == self.generation && self.at_login_window() {
             self.revoke(RevokeReason::Closed(CloseReason::HelperError), now)
         } else {
             vec![]
@@ -319,13 +344,9 @@ impl BrokerCore {
             State::AuthorizedConsole { .. } => (PeerRole::AquaAgent, AuthBucket::Desktop),
             _ => return Err(Reject::Unavailable),
         };
-        if self.connections.values().any(|c| c.deadline.is_none()) {
-            return Err(Reject::Busy);
-        }
-        if self.connections.len() >= MAX_PENDING
-            || self
-                .connections
-                .values()
+        let pending = self.connections.values().filter(|c| c.deadline.is_some());
+        if pending.clone().count() >= MAX_PENDING
+            || pending
                 .filter(|c| c.peer.ip().to_canonical() == peer.ip().to_canonical())
                 .count()
                 >= PER_IP
@@ -379,14 +400,23 @@ impl BrokerCore {
             self.remove(conn_id, &mut actions);
             return actions;
         }
+        self.expire_handover(now);
+        let outcome = match (&mut self.recent_handover, bucket, outcome) {
+            (Some((operator, _, retries)), AuthBucket::Desktop, VerdictOutcome::Refused)
+                if *operator == ip.to_canonical() && *retries > 0 =>
+            {
+                *retries -= 1;
+                VerdictOutcome::Neutral
+            }
+            _ => outcome,
+        };
         if outcome != VerdictOutcome::Neutral {
             self.guard(bucket)
                 .record_auth(now, ip, outcome == VerdictOutcome::Accepted);
         }
         if outcome == VerdictOutcome::Accepted {
-            self.connections.get_mut(&conn_id).unwrap().deadline = None;
-            // The first successful login wins. Revoke every competing
-            // handshake before granting any access to the helper.
+            self.recent_handover = None;
+            // Revoke the incumbent and all competing handshakes first.
             for id in self
                 .connections
                 .keys()
@@ -396,6 +426,7 @@ impl BrokerCore {
             {
                 self.remove(id, &mut actions);
             }
+            self.connections.get_mut(&conn_id).unwrap().deadline = None;
             if bucket == AuthBucket::Prelogin {
                 actions.push(BrokerAction::GrantBridge { conn_id });
             }
@@ -446,7 +477,17 @@ impl BrokerCore {
         vec![BrokerAction::ShutdownConn { conn_id: id }]
     }
 
+    fn expire_handover(&mut self, now: Instant) {
+        if self
+            .recent_handover
+            .is_some_and(|(_, start, _)| now.duration_since(start) >= Duration::from_secs(60))
+        {
+            self.recent_handover = None;
+        }
+    }
+
     pub fn tick(&mut self, now: Instant) -> Vec<BrokerAction> {
+        self.expire_handover(now);
         if matches!(self.state,State::Transition{deadline,..} if now>=deadline) {
             return self.revoke(RevokeReason::Closed(CloseReason::TransitionExpired), now);
         }
@@ -674,6 +715,21 @@ mod tests {
     }
 
     #[test]
+    fn permissions_denied_before_helper_ready_closes_registration() {
+        let t = Instant::now();
+        let mut b = core("");
+        b.console_changed(snapshot(false), t);
+        b.helper_error(b.generation(), t);
+        assert_eq!(
+            b.state(),
+            State::Closed {
+                reason: CloseReason::HelperError
+            }
+        );
+        assert_eq!(b.admit(peer(), t), Err(Reject::Unavailable));
+    }
+
+    #[test]
     fn helper_exit_and_error_revoke_without_strikes() {
         let t = Instant::now();
         let mut b = core("GUARD_LOCKOUT_THRESHOLD=1");
@@ -717,7 +773,6 @@ mod tests {
         assert_eq!(actions.len(), 7);
         assert!(b.verdict(a, 1, Accepted, t).is_empty());
         assert!(b.verdict(z, 2, Accepted, t).is_empty());
-        assert_eq!(b.admit(peer(), t), Err(Reject::Busy));
         assert!(b.tick(t + PREAUTH).is_empty());
         b.session_closed(z, 2, false, t + PREAUTH);
         let a = b.admit(peer(), t + PREAUTH).unwrap();
@@ -730,6 +785,73 @@ mod tests {
             b.tick(t + PREAUTH * 2),
             [ShutdownConn { conn_id: 6 }, KillWorker { conn_id: 6 }]
         );
+    }
+
+    #[test]
+    fn only_authenticated_takeover_evicts_the_incumbent() {
+        for desktop in [false, true] {
+            let t = Instant::now();
+            let mut b = core("GUARD_LOCKOUT_THRESHOLD=1");
+            activate(&mut b, desktop, t);
+            let incumbent = auth(&mut b, t, Accepted);
+            let wrong = b.admit("10.0.0.1:1".parse().unwrap(), t).unwrap();
+            let actions = b.verdict(wrong, 2, Refused, t);
+            assert_eq!(actions[0], ShutdownConn { conn_id: 2 });
+            assert_eq!(actions.len(), if desktop { 1 } else { 2 });
+            assert!(matches!(
+                b.admit("10.0.0.1:2".parse().unwrap(), t),
+                Err(Reject::Guard(_))
+            ));
+            assert!(b.connections[&incumbent.conn_id].deadline.is_none());
+            let winner = b.admit("127.0.0.1:3".parse().unwrap(), t).unwrap();
+            let other = b.admit("127.0.0.1:4".parse().unwrap(), t).unwrap();
+            let actions = b.verdict(winner, 3, Accepted, t);
+            let mut expected = vec![];
+            for id in [1, 4] {
+                expected.push(ShutdownConn { conn_id: id });
+                if !desktop {
+                    expected.push(KillWorker { conn_id: id });
+                }
+            }
+            if !desktop {
+                expected.push(GrantBridge { conn_id: 3 });
+            }
+            assert_eq!(actions, expected);
+            assert!(b.verdict(other, 4, Accepted, t).is_empty());
+            assert_eq!(b.connections.len(), 1);
+            assert!(b.connections[&3].deadline.is_none());
+        }
+    }
+
+    #[test]
+    fn cached_password_grace_is_limited_to_operator_time_and_count() {
+        let t = Instant::now();
+        for scenario in ["count", "expiry", "success"] {
+            let mut b = core("GUARD_LOCKOUT_THRESHOLD=1");
+            activate(&mut b, false, t);
+            auth(&mut b, t, Accepted);
+            activate(&mut b, true, t);
+            let other = "10.0.0.1:2".parse().unwrap();
+            let bad = b.admit(other, t).unwrap();
+            b.verdict(bad, bad.conn_id, Refused, t);
+            assert!(matches!(b.admit(other, t), Err(Reject::Guard(_))));
+            let now = match scenario {
+                "count" => {
+                    for _ in 0..3 {
+                        let a = b.admit("[::ffff:127.0.0.1]:4".parse().unwrap(), t).unwrap();
+                        b.verdict(a, a.conn_id, Refused, t);
+                    }
+                    t
+                }
+                "success" => {
+                    auth(&mut b, t, Accepted);
+                    t
+                }
+                _ => t + Duration::from_secs(60),
+            };
+            auth(&mut b, now, Refused);
+            locked(&mut b, now);
+        }
     }
 
     #[test]

@@ -40,7 +40,7 @@ use tokio_rustls::{rustls, TlsConnector};
 
 // ---- server-side test doubles ---------------------------------------------
 
-struct TestInput;
+pub(crate) struct TestInput;
 impl RdpServerInputHandler for TestInput {
     fn keyboard(&mut self, _e: KeyboardEvent) {}
     fn mouse(&mut self, _e: MouseEvent) {}
@@ -58,8 +58,8 @@ impl RdpServerDisplayUpdates for TestUpdates {
     }
 }
 
-struct TestDisplay {
-    size: ServerDesktopSize,
+pub(crate) struct TestDisplay {
+    pub(crate) size: ServerDesktopSize,
 }
 #[async_trait::async_trait]
 impl RdpServerDisplay for TestDisplay {
@@ -2842,7 +2842,12 @@ async fn audio_waves_reach_the_client_over_the_static_channel() -> anyhow::Resul
             let feeder_sender = Arc::clone(&sender);
             let feeder = tokio::task::spawn_local(async move {
                 let wave = vec![7u8; 3528]; // 20 ms of 44.1 kHz 16-bit stereo
-                for ts in 0u32..=u32::MAX / 20 {
+                #[allow(
+                    unknown_lints,
+                    clippy::for_unbounded_range,
+                    reason = "the test cancels this continuous feeder after receiving audio"
+                )]
+                for ts in 0u32.. {
                     let tx = feeder_sender.lock().unwrap().clone();
                     if let Some(tx) = tx {
                         let _ = tx.try_send((wave.clone(), ts * 20, None));

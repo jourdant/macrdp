@@ -34,6 +34,14 @@ async fn receive(control: &UnixStream) -> Result<PeerToBroker> {
     tokio::task::spawn_blocking(move || ipc::recv_msg_with_fds(&stream).map(|(msg, _)| msg)).await?
 }
 
+fn test_tls() -> Result<crate::TlsMaterial> {
+    let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    crate::make_tls_acceptor_from_pem_bytes(
+        pair.cert.pem().as_bytes(),
+        pair.key_pair.serialize_pem().as_bytes(),
+    )
+}
+
 async fn exercise(name: &str, pass: &str, nla: bool) -> Result<()> {
     let local = tokio::task::LocalSet::new();
     tokio::time::timeout(
@@ -42,11 +50,7 @@ async fn exercise(name: &str, pass: &str, nla: bool) -> Result<()> {
             let (control, worker) = UnixStream::pair()?;
             control.set_read_timeout(Some(Duration::from_secs(5)))?;
             let source = BrokerSource::from_worker_fd(worker.into())?;
-            let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
-            let tls = crate::make_tls_acceptor_from_pem_bytes(
-                pair.cert.pem().as_bytes(),
-                pair.key_pair.serialize_pem().as_bytes(),
-            )?;
+            let tls = test_tls()?;
             let task = tokio::task::spawn_local(super::worker::serve(
                 source,
                 tls,
@@ -248,11 +252,7 @@ async fn revoke_or_control_eof_cancels_a_stalled_handshake() -> Result<()> {
     for send_revoke in [false, true] {
         let (control, worker) = UnixStream::pair()?;
         let source = BrokerSource::from_worker_fd(worker.into())?;
-        let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
-        let tls = crate::make_tls_acceptor_from_pem_bytes(
-            pair.cert.pem().as_bytes(),
-            pair.key_pair.serialize_pem().as_bytes(),
-        )?;
+        let tls = test_tls()?;
         let mut client = forward(&control, 9).await?;
         let stop = async {
             tokio::task::yield_now().await;
@@ -288,4 +288,218 @@ async fn revoke_or_control_eof_cancels_a_stalled_handshake() -> Result<()> {
         .await??;
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn accepted_socket_keepalive() -> Result<()> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let _client = std::net::TcpStream::connect(listener.local_addr()?)?;
+    let (socket, _) = listener.accept()?;
+    super::set_keepalive(&socket)?;
+    #[cfg(target_os = "macos")]
+    let idle = libc::TCP_KEEPALIVE;
+    #[cfg(target_os = "linux")]
+    let idle = libc::TCP_KEEPIDLE;
+    for (level, opt, expected) in [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, idle, 15),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 5),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3),
+    ] {
+        let mut value = 0_i32;
+        let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+        // SAFETY: all options return one C int.
+        assert_eq!(
+            unsafe {
+                libc::getsockopt(
+                    socket.as_raw_fd(),
+                    level,
+                    opt,
+                    std::ptr::from_mut(&mut value).cast(),
+                    &mut len,
+                )
+            },
+            0
+        );
+        // Darwin may return the SO_KEEPALIVE bit mask for this boolean.
+        if level == libc::SOL_SOCKET {
+            assert_ne!(value, 0);
+        } else {
+            assert_eq!(value, expected);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn aqua_survives_disconnected_socket_and_full_queue() -> Result<()> {
+    use ironrdp_server::{ConnectionHandler, ConnectionSource};
+    let (control, agent) = UnixStream::pair()?;
+    control.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut source = BrokerSource::start(agent, false)?;
+    let mut hook = source.hook();
+    // A listening descriptor deterministically reproduces ENOTCONN from
+    // getpeername after a reset, without racing the TCP stack.
+    let disconnected = TcpListener::bind("127.0.0.1:0").await?;
+    ipc::send_msg_with_fds(
+        &control,
+        &BrokerToPeer::AcceptConn {
+            conn_id: 1,
+            peer: disconnected.local_addr()?,
+        },
+        &[disconnected.as_raw_fd()],
+    )?;
+    assert_eq!(
+        receive(&control).await?,
+        PeerToBroker::SessionClosed {
+            conn_id: 1,
+            errored: false
+        }
+    );
+    let mut clients = vec![];
+    for id in 2..=6 {
+        clients.push(forward(&control, id).await?);
+    }
+    assert_eq!(
+        receive(&control).await?,
+        PeerToBroker::SessionClosed {
+            conn_id: 6,
+            errored: false
+        }
+    );
+    let mut accepted = vec![];
+    for client in &clients[..4] {
+        let incoming = source.accept().await?.context("agent stopped")?;
+        assert_eq!(incoming.peer, Some(client.local_addr()?));
+        accepted.push(incoming);
+    }
+    let later = forward(&control, 7).await?;
+    let incoming = source.accept().await?.context("agent stopped")?;
+    assert_eq!(incoming.peer, Some(later.local_addr()?));
+    hook.on_authenticated_from(accepted[1].peer, false, None);
+    hook.on_authenticated_from(incoming.peer, true, None);
+    for (id, outcome) in [(3, VerdictOutcome::Refused), (7, VerdictOutcome::Accepted)] {
+        assert!(
+            matches!(receive(&control).await?,PeerToBroker::AuthVerdict{conn_id,outcome:actual,..} if conn_id==id && actual==outcome)
+        );
+    }
+    hook.on_disconnected(accepted[0].peer.unwrap(), Duration::ZERO, None);
+    assert_eq!(
+        receive(&control).await?,
+        PeerToBroker::SessionClosed {
+            conn_id: 2,
+            errored: false
+        }
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn broker_socket_registration_and_hangup_revoke_pending_login() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("mr-hup-{}", std::process::id()));
+    let listener = tokio::net::UnixListener::bind(&path)?;
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let client = TcpStream::connect(tcp.local_addr()?).await?;
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::broker::exercise_reload(listener, &path, tcp, client),
+    )
+    .await;
+    std::fs::remove_file(path)?;
+    result?
+}
+
+#[tokio::test]
+async fn aqua_credssp_only_a_valid_newcomer_preempts() -> Result<()> {
+    use crate::conn_test::{client_config, connect_client_with_config, TestDisplay, TestInput};
+    use ironrdp_server::{ConnectionPolicy, Credentials, DesktopSize, RdpServer};
+    let (control, agent) = UnixStream::pair()?;
+    control.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut source = BrokerSource::start(agent, false)?;
+    let tls = test_tls()?;
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_hybrid(tls.acceptor, tls.spki_der)
+        .with_input_handler(TestInput)
+        .with_display_handler(TestDisplay {
+            size: DesktopSize {
+                width: 640,
+                height: 480,
+            },
+        })
+        .with_connection_handler(Some(Box::new(source.hook())))
+        .with_connection_policy(ConnectionPolicy::Preempt)
+        .build();
+    server.set_credentials(Some(Credentials {
+        username: "alice".into(),
+        password: PASSWORD.into(),
+        domain: None,
+    }));
+    let client = |password: &str| {
+        let mut cfg = client_config(640, 480);
+        cfg.enable_credssp = true;
+        cfg.enable_tls = false;
+        cfg.credentials = ironrdp_connector::Credentials::UsernamePassword {
+            username: "alice".into(),
+            password: password.into(),
+        };
+        cfg
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::LocalSet::new().run_until(async {
+            let task = tokio::task::spawn_local(async move { source.serve(&mut server).await });
+            let first =
+                connect_client_with_config(forward(&control, 1).await?, client(PASSWORD), None)
+                    .await?;
+            assert!(matches!(
+                receive(&control).await?,
+                PeerToBroker::AuthVerdict {
+                    conn_id: 1,
+                    outcome: VerdictOutcome::Accepted,
+                    ..
+                }
+            ));
+            let _stalled = forward(&control, 2).await?;
+            assert!(
+                connect_client_with_config(forward(&control, 3).await?, client("wrong"), None)
+                    .await
+                    .is_err()
+            );
+            assert!(matches!(
+                receive(&control).await?,
+                PeerToBroker::AuthVerdict {
+                    conn_id: 3,
+                    outcome: VerdictOutcome::Refused,
+                    ..
+                }
+            ));
+            let winner =
+                connect_client_with_config(forward(&control, 4).await?, client(PASSWORD), None)
+                    .await?;
+            assert!(matches!(
+                receive(&control).await?,
+                PeerToBroker::AuthVerdict {
+                    conn_id: 4,
+                    outcome: VerdictOutcome::Accepted,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                receive(&control).await?,
+                PeerToBroker::SessionClosed { conn_id: 1, .. }
+            ));
+            drop((winner, first));
+            assert!(matches!(
+                receive(&control).await?,
+                PeerToBroker::SessionClosed { conn_id: 4, .. }
+            ));
+            drop(control);
+            task.await??;
+            anyhow::Ok(())
+        }),
+    )
+    .await?
 }

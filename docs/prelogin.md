@@ -35,6 +35,8 @@ The default source is `/Applications/macrdp.app`. Use `--app PATH` to select a
 different build and `--prelogin-user NAME` to change the default
 `macrdp-prelogin` name. Save the random pre-login password in a password manager.
 It's displayed once. Avoid terminal recording and output redirection.
+The installer rejects ad-hoc signatures by default. For a trusted development
+build only, pass `--allow-adhoc` on install or upgrade.
 
 Both phases present the same certificate. Supply `--cert PATH --key PATH` together
 for a PEM certificate and matching unencrypted private key. Otherwise the installer
@@ -58,7 +60,9 @@ Verify the fingerprint out of band before accepting a new identity.
    Type your own macOS credentials into the login window. The broker disconnects
    the session as the console changes. **Reconnect once** to the same endpoint
    with your ordinary desktop credentials. Use separate client profiles to
-   avoid saved-password retries, which can count towards lockout.
+   avoid saved-password retries. During the first 60 seconds after handover,
+   up to three refusals from the same IP count toward the rate limit only.
+   A successful login ends this grace period.
 
 ### Periodic Screen Recording consent
 
@@ -87,9 +91,16 @@ its connection to that agent only after authentication. See the
 
 There is one authorized account and one active desktop. Switching to another
 account closes remote access. Pre-login is bitmap-only with positional key input,
-no clipboard, device channels or automatic unlock. The desktop agent uses the
-broker socket exclusively. The controller preserves this when rewriting its plist.
+no clipboard, device channels or automatic unlock. LoginWindow does not
+synchronize Caps Lock with the client. Use Shift for uppercase letters.
+
+The desktop agent uses the broker socket exclusively. The controller preserves
+this when rewriting its plist.
 Privileged jobs use `/Library/Application Support/macrdp/prelogin.conf`.
+The broker reads the pre-login secret from
+`/Library/Application Support/macrdp/cred/prelogin.cred` (root-owned mode 0600
+inside a root-only 0700 directory). A new authenticated connection replaces
+the previous session. Failed authentication leaves that session running.
 Check `/Library/Logs/macrdp/{broker,prelogin-helper}.err.log` for startup failures.
 
 ## Maintenance and rollback
@@ -97,25 +108,38 @@ Check `/Library/Logs/macrdp/{broker,prelogin-helper}.err.log` for startup failur
 ```sh
 sudo packaging/install-prelogin.sh rotate-credential
 sudo packaging/install-prelogin.sh revoke-credential
+sudo packaging/install-prelogin.sh renew-cert
 sudo packaging/install-prelogin.sh upgrade --app /Applications/macrdp.app
 sudo packaging/install-prelogin.sh disable
 sudo packaging/install-prelogin.sh uninstall --purge-user
 ```
 
-These are independent operations. Expect disconnections. Rotation prints a new
+These are independent operations. Rotation prints a new
 secret once. Revocation removes the secret and stops pre-login authentication
-until you rotate or reinstall. Both restart an active broker. Overwriting a file
+until you rotate or reinstall. Both signal the broker to close pre-login
+connections and leave desktop sessions running. Overwriting a file
 cannot guarantee erasure from APFS snapshots or backups.
 
-Upgrade verifies and swaps the system bundle, restarts the jobs and rolls back
+`renew-cert` replaces the TLS key and certificate with a new self-signed X.509
+v3 pair, restarts the jobs and prints the SHA-256 fingerprint. It disconnects
+active clients. Verify the new fingerprint before reconnecting.
+
+Upgrade migrates the legacy credential into the private directory. It checks
+the new signature against the installed app's designated requirement. Use
+`--force-identity` only after independently verifying a change of signer.
+The installer swaps the system bundle, restarts the jobs and rolls back
 on startup failure. Replacing only the copy in Applications leaves the system
 build untouched. Recheck permissions if signing identity changes.
 
 Disable removes both system jobs and the socket, moves the config to
 `prelogin.conf.disabled` and restores the ordinary user agent from
 `com.clintcan.macrdp.plist.pre-prelogin.bak`. The ordinary agent resumes its
-own bind settings. Run `install --user alice` again to reuse the saved settings
-and TLS identity with a fresh password. Uninstall also removes the system app,
+own bind settings. If no agent existed before installation, disable removes
+the broker agent instead. A failed restoration stops uninstall so you can
+resolve the issue and retry before removing the system copy.
+
+Run `install --user alice` again to reuse the saved settings and TLS identity
+with a fresh password. Uninstall also removes the system app,
 configuration, credentials, TLS pair and system logs. Include `--purge-user` to
 delete the worker account and group. The ordinary user's files and Keychain stay.
 

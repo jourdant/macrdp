@@ -40,8 +40,18 @@ fn open(path: &Path, write: bool) -> io::Result<File> {
         .open(path)
 }
 
+fn verify_parent(path: &Path) -> Result<()> {
+    let dir = path.parent().context("missing credential directory")?;
+    super::config::verify_root_owned_dir(dir)?;
+    ensure!(
+        fs::symlink_metadata(dir)?.mode() & 0o7777 == 0o700,
+        "expected private 0700 credential directory"
+    );
+    Ok(())
+}
+
 pub fn open_for_worker(path: &Path) -> Result<OwnedFd> {
-    super::config::verify_root_owned_dir(path.parent().context("missing credential directory")?)?;
+    verify_parent(path)?;
     let file = open(path, false)?;
     validate(&file, 0)?;
     Ok(file.into())
@@ -72,7 +82,7 @@ fn read_owned(fd: OwnedFd, owner: u32) -> Result<Zeroizing<String>> {
 }
 
 pub fn rotate(path: &Path) -> Result<Zeroizing<String>> {
-    super::config::verify_root_owned_dir(path.parent().context("missing credential directory")?)?;
+    verify_parent(path)?;
     rotate_owned(path, 0)
 }
 
@@ -102,7 +112,7 @@ fn rotate_owned(path: &Path, owner: u32) -> Result<Zeroizing<String>> {
 }
 
 pub fn revoke(path: &Path) -> Result<()> {
-    super::config::verify_root_owned_dir(path.parent().context("missing credential directory")?)?;
+    verify_parent(path)?;
     revoke_owned(path, 0)
 }
 
@@ -126,6 +136,7 @@ pub enum Status {
 pub fn status(path: &Path) -> Result<Status> {
     match open(path, false) {
         Ok(file) => {
+            verify_parent(path)?;
             read_fd(file.into())?;
             Ok(Status::Ready)
         }
@@ -177,6 +188,10 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(read_owned(open(&path, false).unwrap().into(), uid).is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = path.with_extension("hardlink");
+        fs::hard_link(&path, &link).unwrap();
+        assert!(read_owned(open(&path, false).unwrap().into(), uid).is_err());
+        fs::remove_file(link).unwrap();
         for bytes in [vec![b'0'; 49], vec![b'0'; 47], vec![0; 48]] {
             fs::write(&path, bytes).unwrap();
             assert!(read_owned(open(&path, false).unwrap().into(), uid).is_err());

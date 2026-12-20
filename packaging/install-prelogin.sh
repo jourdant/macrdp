@@ -12,7 +12,8 @@ base="/Library/Application Support/macrdp"
 app="$base/macrdp.app"
 bin="$app/Contents/MacOS/macrdp"
 conf="$base/prelogin.conf"
-cred="$base/prelogin.cred"
+cred="$base/cred/prelogin.cred"
+legacy="$base/prelogin.cred"
 socket="$base/run/broker.sock"
 logs=/Library/Logs/macrdp
 label=com.clintcan.macrdp
@@ -24,9 +25,9 @@ agent="/Library/LaunchAgents/$helper.plist"
 die() { echo "install-prelogin: $*" >&2; exit 1; }
 usage() {
     cat >&2 <<EOF
-Usage: sudo $0 install --user NAME [--bind IP:PORT] [--app PATH] [--cert PATH --key PATH] [--prelogin-user NAME]
-       sudo $0 status | rotate-credential | revoke-credential | disable
-       sudo $0 upgrade [--app PATH]
+Usage: sudo $0 install --user NAME [--bind IP:PORT] [--app PATH] [--cert PATH --key PATH] [--prelogin-user NAME] [--allow-adhoc]
+       sudo $0 status | rotate-credential | revoke-credential | renew-cert | disable
+       sudo $0 upgrade [--app PATH] [--allow-adhoc] [--force-identity]
        sudo $0 uninstall [--purge-user]
 EOF
     exit 2
@@ -98,6 +99,7 @@ create_role() {
         done
         ((n >= 200)) || die "no free system UID/GID"
         dscl . -create /Groups/_macrdp
+        CREATED_ROLE=1
         dscl . -create /Groups/_macrdp PrimaryGroupID "$n"
         dscl . -create /Groups/_macrdp Password '*'
         dscl . -create /Users/_macrdp
@@ -113,7 +115,12 @@ create_role() {
 }
 
 verify_app() {
-    local executable="$1/Contents/MacOS/macrdp"
+    local executable="$1/Contents/MacOS/macrdp" details
+    details=$(codesign -dv "$1" 2>&1) || return 1
+    if [[ $details == *Signature=adhoc* && $allow_adhoc != yes ]]; then
+        echo "Ad-hoc signature rejected. Use --allow-adhoc only for a trusted test build." >&2
+        return 1
+    fi
     [[ -x $executable && $(plutil -extract CFBundleExecutable raw "$1/Contents/Info.plist") == macrdp ]] &&
         codesign --verify --strict "$1" &&
         codesign --verify --strict "$executable" &&
@@ -126,7 +133,7 @@ verify_app() {
 }
 
 stage_app() {
-    local copy="$stage/macrdp.app"
+    local copy="$stage/macrdp.app" requirement
     [[ -d $source_app && ! -L $source_app ]] || die "missing app: $source_app"
     source_app=$(cd "$source_app" && pwd -P)
     cp -RX "$source_app" "$copy"
@@ -135,6 +142,12 @@ stage_app() {
     chmod -RN "$copy"
     chmod -R 'u=rwX,go=rX' "$copy"
     verify_app "$copy" || die "invalid signature or missing __CGPreLoginApp section"
+    if [[ $command == upgrade && $force_identity != yes ]]; then
+        requirement=$(codesign -d -r- "$app" 2>&1 | sed -nE 's/^(# )?designated => //p') || requirement=
+        if [[ -z $requirement ]] || ! codesign --verify --strict -R="$requirement" "$copy"; then
+            die "new build does not meet the installed designated requirement. Inspect the signer before using --force-identity"
+        fi
+    fi
 }
 
 # Darwin RENAME_SWAP exchanges two nonempty directories atomically. The old
@@ -154,10 +167,10 @@ stage_tls() {
     if [[ -n $cert ]]; then
         cat < "$cert" > "$tls/cert.pem"
         cat < "$key" > "$tls/key.pem"
-    elif [[ -f $base/tls/cert.pem || -f $base/tls/key.pem ]]; then
+    elif [[ $command != renew-cert && ( -f $base/tls/cert.pem || -f $base/tls/key.pem ) ]]; then
         cat "$base/tls/cert.pem" > "$tls/cert.pem"
         cat "$base/tls/key.pem" > "$tls/key.pem"
-    elif as_user test -f "$support/cert.pem" && as_user test -f "$support/key.pem"; then
+    elif [[ $command != renew-cert ]] && as_user test -f "$support/cert.pem" && as_user test -f "$support/key.pem"; then
         as_user cat "$support/cert.pem" > "$tls/cert.pem"
         as_user cat "$support/key.pem" > "$tls/key.pem"
     else
@@ -190,6 +203,33 @@ CNF
     chmod 600 "$tls/key.pem"
 }
 
+# Publish a fresh inode inside the private directory even if a local account
+# linked the old credential. Never follow or overwrite a legacy link.
+migrate_credential() {
+    ensure_dir "$base/cred" 700
+    local configured
+    configured=$(field PRELOGIN_CRED_FILE)
+    if [[ $configured == "$legacy" || -z $configured ]]; then
+        if [[ -e $legacy ]]; then
+            [[ -f $legacy && ! -L $legacy && $(stat -f '%u:%Lp:%z' "$legacy") == 0:600:48 ]] ||
+                die "unsafe legacy credential, revoke it first"
+            install -o root -g wheel -m 600 "$legacy" "$stage/secret"
+            mv -f "$stage/secret" "$cred"
+        else
+            # A revoked legacy credential must stay revoked across an upgrade.
+            rm -f "$cred"
+        fi
+        sed '/^PRELOGIN_CRED_FILE=/d' "$settings" > "$stage/config"
+        printf 'PRELOGIN_CRED_FILE=%s\n' "$cred" >> "$stage/config"
+        chown root:wheel "$stage/config"
+        chmod 644 "$stage/config"
+        mv "$stage/config" "$settings"
+    elif [[ $configured != "$cred" ]]; then
+        die "unexpected PRELOGIN_CRED_FILE in $settings"
+    fi
+    rm -f "$legacy"
+}
+
 # Match prelogin::cred (24 random bytes as 48 hex digits, no trailing LF).
 # No CLI dependency, argv secret or shell variable. Publish by rename.
 rotate() {
@@ -198,12 +238,14 @@ rotate() {
     chown root:wheel "$stage/secret"
     chmod 600 "$stage/secret"
     mv -f "$stage/secret" "$cred"
+    rm -f "$legacy"
     printf 'Pre-login user: %s\nPassword (shown once): ' "$(field PRELOGIN_USER)"
     cat "$cred"
     printf '\n'
 }
 
 revoke() {
+    rm -f "$legacy"
     if [[ -e $cred ]]; then
         [[ -f $cred && ! -L $cred && $(stat -f %l "$cred") == 1 ]] || die "unsafe credential file"
         # Best effort on APFS, which may retain snapshots.
@@ -232,8 +274,7 @@ EOF
     settings=$conf
 }
 
-# Preserve binary/XML plists and custom environment settings. If there is no
-# ordinary agent yet, seed one to restore on disable, as the controller would.
+# Preserve the original plist bytes or record that no agent existed.
 user_agent() {
     as_user /usr/bin/python3 -I -S - "$1" "$plist" "$label" "$home" "$bin" "$socket" <<'PY'
 import os, pathlib, plistlib, subprocess, sys, tempfile
@@ -249,6 +290,7 @@ def load_plist(raw: bytes) -> dict:
 action, path, label, home, binary, socket = sys.argv[1:]
 path = pathlib.Path(path)
 backup = path.with_name(path.name + ".pre-prelogin.bak")
+absent = path.with_name(path.name + ".pre-prelogin.none")
 library = pathlib.Path(home) / "Library"
 config = library / "Application Support/macrdp/config.env"
 
@@ -267,10 +309,20 @@ if action == "status":
               else "absent or incorrect")
     sys.exit()
 
-if action == "restore" and backup.is_file():
-    os.replace(backup, path)
+if action == "restore":
+    if not library.is_dir():
+        sys.exit("User Library unavailable. Mount the home directory and retry.")
+    if backup.is_file():
+        os.replace(backup, path)
+    elif absent.is_file():
+        path.unlink(missing_ok=True)
+        absent.unlink()
+    elif path.is_file() and "--broker-socket" in load_plist(path.read_bytes()).get("ProgramArguments", []):
+        sys.exit("Broker agent has no restoration marker. Inspect " + str(path))
     sys.exit()
 
+if backup.exists() or absent.exists():
+    sys.exit("Existing user agent backup or marker. Run disable before installing again.")
 if path.is_file():
     original = path.read_bytes()
     job = load_plist(original)
@@ -283,21 +335,17 @@ else:
                EnvironmentVariables=dict(RUST_LOG="info"),
                StandardErrorPath=str(library / "Logs/macrdp.err.log"),
                ProgramArguments=["/Applications/macrdp.app/Contents/MacOS/macrdp", "--config", str(config)])
-    original = plistlib.dumps(job)
+    original = None
 
 args = job["ProgramArguments"]
-if action == "install":
-    if backup.exists() or "--broker-socket" in args:
-        sys.exit("Existing broker agent or backup. Run disable before installing again.")
-    save(backup, original)
-    args[0] = binary
-    args.extend(["--broker-socket", socket])
-elif "--broker-socket" in args:
-    i = args.index("--broker-socket")
-    del args[i:i+2]
-    args[0] = "/Applications/macrdp.app/Contents/MacOS/macrdp"
+if "--broker-socket" in args:
+    sys.exit("Existing broker agent. Run disable before installing again.")
+if original is None:
+    save(absent, b"")
 else:
-    sys.exit()
+    save(backup, original)
+args[0] = binary
+args.extend(["--broker-socket", socket])
 save(path, plistlib.dumps(job))
 PY
 }
@@ -326,7 +374,7 @@ bootstrap() {
 }
 
 start_user() {
-    if loaded "$gui"; then
+    if as_user test -f "$plist" && loaded "$gui"; then
         launchctl enable "$gui/$label"
         bootstrap "$gui" "$plist" as_user
     fi
@@ -393,11 +441,12 @@ disable() {
     if [[ -f $base/.restore-agent ]]; then
         if installed_user; then
             bootout "$gui/$label"
-            user_agent restore
+            user_agent restore || { echo "Cannot restore user LaunchAgent. Keeping system files for retry." >&2; return 1; }
             start_user
             rm -f "$base/.restore-agent"
         else
-            echo "Account identity changed or missing, skipping user agent restore" >&2
+            echo "Account identity changed or missing. Cannot restore user LaunchAgent. Keeping system files for retry." >&2
+            return 1
         fi
     fi
 }
@@ -436,14 +485,24 @@ status() {
 cleanup() {
     local rc=$?
     trap - EXIT
+    set +e
     if [[ $rollback == upgrade ]]; then
         echo "Upgrade failed, restoring previous build" >&2
-        stop_jobs
+        (stop_jobs)
         if [[ $swapped == yes ]]; then swap_dirs "$stage/macrdp.app" "$app"; fi
-        start_jobs
+        (start_jobs)
+    elif [[ $rollback == renew ]]; then
+        echo "Certificate renewal failed, restoring previous identity" >&2
+        (stop_jobs)
+        if [[ $swapped == yes ]]; then swap_dirs "$stage/tls" "$base/tls"; fi
+        (start_jobs)
     elif [[ $rollback == install ]]; then
         echo "Install failed, disabling pre-login" >&2
-        disable
+        (disable)
+        if (( CREATED_ROLE )); then
+            dscl . -delete /Users/_macrdp
+            dscl . -delete /Groups/_macrdp
+        fi
     fi
     if [[ -n $stage ]]; then rm -rf "$stage"; fi
     exit "$rc"
@@ -453,8 +512,8 @@ install_mode() {
     [[ ! -f $conf ]] || die "already installed, use upgrade or disable first"
     resolve_user || die "expected a non-root local short name"
     [[ ! -e $base/.restore-agent ]] || die "run disable to finish restoring the previous agent"
-    if as_user test -e "$plist.pre-prelogin.bak"; then
-        die "existing backup at $plist.pre-prelogin.bak, inspect it before installing"
+    if as_user test -e "$plist.pre-prelogin.bak" || as_user test -e "$plist.pre-prelogin.none"; then
+        die "existing restoration marker for $plist, inspect it before installing"
     fi
     if [[ -f $settings ]]; then
         [[ $user_id == "$(field AUTHORIZED_UID)" && $uuid == "$(field AUTHORIZED_UUID)" ]] ||
@@ -484,7 +543,9 @@ PY
     stage_app
     stage_tls
     plutil -lint "$pkg/prelogin-broker.plist.template" "$pkg/prelogin-helper.plist.template"
+    rollback=install
     create_role
+    ensure_dir "$base/cred" 700
     ensure_dir "$base/run" 755
     ensure_dir "$logs" 750
     as_user mkdir -p "$support"
@@ -496,7 +557,6 @@ PY
     if [[ -d $base/tls ]]; then swap_dirs "$stage/tls" "$base/tls"
     else mv "$stage/tls" "$base/tls"; fi
 
-    rollback=install
     write_settings
     bootout "$gui/$label"
     user_agent install
@@ -519,9 +579,13 @@ EOF
 command=${1:-}
 [[ $# -gt 0 ]] || usage
 shift
-account='' bind='' login='' source_app='' cert='' key='' purge=no
+account='' bind='' login='' source_app='' cert='' key='' purge=no allow_adhoc=no force_identity=no CREATED_ROLE=0
 while (($#)); do
     if [[ $command == uninstall && $1 == --purge-user ]]; then purge=yes; shift; continue; fi
+    case "$command/$1" in
+        install/--allow-adhoc|upgrade/--allow-adhoc) allow_adhoc=yes; shift; continue ;;
+        upgrade/--force-identity) force_identity=yes; shift; continue ;;
+    esac
     [[ $# -ge 2 && -n $2 ]] || usage
     case "$command/$1" in
         install/--user) account=$2 ;;
@@ -536,17 +600,22 @@ while (($#)); do
 done
 case $command in
     install) [[ -n $account && ( -n $cert && -n $key || -z $cert && -z $key ) ]] || usage ;;
-    status|rotate-credential|revoke-credential|upgrade|disable|uninstall) ;;
+    status|rotate-credential|revoke-credential|renew-cert|upgrade|disable|uninstall) ;;
     *) usage ;;
 esac
 (( EUID == 0 )) || die "run as root with sudo"
+
+for tool in /usr/bin/{python3,plutil,otool,openssl,codesign}; do
+    [[ -x $tool ]] || die "missing $tool. Install Command Line Tools with xcode-select --install"
+done
+xcode-select -p >/dev/null 2>&1 || die "Command Line Tools required. Run xcode-select --install"
 
 for dir in /Library "/Library/Application Support" /Library/Logs /Library/LaunchDaemons /Library/LaunchAgents; do
     trusted_dir "$dir"
 done
 exec 9>/var/run/com.clintcan.macrdp.prelogin.lock
 lockf -t 0 9 || die "another pre-login operation is running"
-for dir in "$base" "$base/run" "$base/tls" "$logs"; do
+for dir in "$base" "$base/run" "$base/tls" "$base/cred" "$logs"; do
     if [[ -e $dir || -L $dir ]]; then trusted_dir "$dir"; fi
 done
 settings=$conf
@@ -582,23 +651,40 @@ case $command in
         stage_app
         rollback=upgrade
         stop_jobs
+        migrate_credential
         swap_dirs "$stage/macrdp.app" "$app"
         swapped=yes
         start_jobs
         rollback=
         ;;
+    renew-cert)
+        [[ -f $conf ]] || die "no active installation"
+        installed_user || die "authorized account changed"
+        stage=$(mktemp -d "$base/.renew.XXXXXXXX")
+        stage_tls
+        rollback=renew
+        stop_jobs
+        swap_dirs "$stage/tls" "$base/tls"
+        swapped=yes
+        start_jobs
+        rollback=
+        openssl x509 -in "$base/tls/cert.pem" -noout -sha256 -fingerprint
+        ;;
     rotate-credential|revoke-credential)
         [[ -f $settings ]] || die "no installed configuration"
-        user_id=$(field AUTHORIZED_UID)
+        stage=$(mktemp -d "$base/.credential.XXXXXXXX")
         if [[ $command == rotate-credential ]]; then
-            stage=$(mktemp -d "$base/.rotate.XXXXXXXX")
+            [[ $(field PRELOGIN_CRED_FILE) == "$cred" ]] || die "upgrade before rotating a legacy credential"
+            ensure_dir "$base/cred" 700
             rotate
         else
             revoke
         fi
-        if [[ -f $conf ]]; then
-            stop_broker
-            start_broker
+        if [[ -f $conf ]] && ! launchctl kill SIGHUP "system/$broker"; then
+            if loaded "system/$broker"; then
+                die "credential updated but broker reload failed. Check launchctl print system/$broker"
+            fi
+            echo "Broker stopped. Credential change takes effect at next start." >&2
         fi
         ;;
 esac

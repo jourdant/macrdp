@@ -102,7 +102,7 @@ impl PreloginConfig {
             prelogin_user: get("PRELOGIN_USER", Some(DEFAULT_PRELOGIN_USER))?,
             prelogin_cred_file: path(get(
                 "PRELOGIN_CRED_FILE",
-                Some(&format!("{PRELOGIN_DIR}/prelogin.cred")),
+                Some(&format!("{PRELOGIN_DIR}/cred/prelogin.cred")),
             )?)?,
             worker_user: get("WORKER_USER", Some("_macrdp"))?,
             worker_uid: get("WORKER_UID", None)?.parse()?,
@@ -203,6 +203,10 @@ mod tests {
         let cfg = PreloginConfig::parse(CONFIG).unwrap();
         assert_eq!(cfg.bind.port(), 3390);
         assert_eq!(cfg.prelogin_user, DEFAULT_PRELOGIN_USER);
+        assert_eq!(
+            cfg.prelogin_cred_file,
+            Path::new(PRELOGIN_DIR).join("cred/prelogin.cred")
+        );
         assert_eq!(cfg.worker_user, "_macrdp");
         assert_eq!(cfg.tls_key, Path::new(PRELOGIN_DIR).join("tls/key.pem"));
         let cfg = PreloginConfig::parse(&format!(
