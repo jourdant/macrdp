@@ -15,6 +15,10 @@ fn main() {
         return;
     }
 
+    println!(
+        "cargo:rustc-link-arg-bin=macrdp=-Wl,-sectcreate,__CGPreLoginApp,__cgpreloginapp,/dev/null"
+    );
+
     // Compile the USB-redirection Obj-C shim (Phase-1b UserHCI spike) and link
     // the public IOUSBHost framework. macOS-only; the module's non-macOS stub
     // never references the extern, so Linux CI builds without any of this.

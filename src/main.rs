@@ -49,6 +49,7 @@ mod multi_monitor;
 mod multitransport;
 #[cfg(any(target_os = "macos", test))]
 mod permissions;
+mod prelogin;
 mod proxy_v2;
 mod rdpdr;
 mod reaper;

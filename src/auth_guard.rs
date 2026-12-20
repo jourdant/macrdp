@@ -313,6 +313,26 @@ impl AuthGuardCore {
         Some(Self::with_config(GuardConfig::from_env(local_only)))
     }
 
+    /// Broker policy comes exclusively from the root-owned configuration.
+    pub(crate) fn for_broker(
+        max_attempts: usize,
+        window: Duration,
+        failure_threshold: u32,
+        base_cooldown: Duration,
+        max_cooldown: Duration,
+    ) -> Self {
+        Self::with_config(GuardConfig {
+            window,
+            max_attempts,
+            failure_threshold,
+            failfast_window: Duration::from_secs(3),
+            base_cooldown,
+            max_cooldown,
+            max_pending: 0, // Broker tracks its own 15-second deadlines by connection ID.
+            exempt_loopback: false,
+        })
+    }
+
     fn with_config(cfg: GuardConfig) -> Self {
         Self {
             ips: HashMap::new(),
