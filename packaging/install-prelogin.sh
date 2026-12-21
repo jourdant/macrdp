@@ -138,16 +138,22 @@ verify_app() {
             echo "Require a non-ad-hoc signature and hardened runtime. Use --allow-adhoc only for a trusted test build." >&2
             return 1
         fi
-        # An empty stream means no entitlements. Fail closed on display or parse errors.
-        codesign -d --entitlements :- "$1" 2>/dev/null | /usr/bin/python3 -I -S -c '
+        # Non-deprecated XML entitlement dump. Fail closed on codesign or parse errors;
+        # zero entitlements produces rc=0 with empty stdout.
+        local ent_xml
+        ent_xml=$(codesign -d --entitlements - --xml "$1" 2>/dev/null) || return 1
+        printf '%s' "$ent_xml" | /usr/bin/python3 -I -S -c '
 import plistlib, sys
 raw = sys.stdin.buffer.read()
 entitlements = plistlib.loads(raw) if raw else {}
 for key in ("com.apple.security.get-task-allow",
             "com.apple.security.cs.disable-library-validation",
-            "com.apple.security.cs.allow-dyld-environment-variables"):
+            "com.apple.security.cs.allow-dyld-environment-variables",
+            "com.apple.security.cs.debugger",
+            "com.apple.security.cs.allow-unsigned-executable-memory",
+            "com.apple.security.cs.disable-executable-page-protection"):
     if entitlements.get(key):
-        sys.exit("Rejected development entitlement: " + key)
+        sys.exit("Rejected dangerous entitlement: " + key)
 ' || return 1
     fi
     [[ -x $executable && $(plutil -extract CFBundleExecutable raw "$1/Contents/Info.plist") == macrdp ]] &&
